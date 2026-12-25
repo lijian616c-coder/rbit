@@ -735,7 +735,11 @@ impl RbitApp {
             Vec::new()
         };
 
-        TableBuilder::new(ui)
+        // 禁用任务表格内文本选择，避免鼠标悬停标题等文字时变成「工」字光标并吞掉整行选中/右键点击（截断标题的悬停完整提示仍正常保留）
+        ui.scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+
+            TableBuilder::new(ui)
             .id_salt("rbit_main_task_table")
             .striped(true)
             .resizable(true)
@@ -941,6 +945,7 @@ impl RbitApp {
                     }
                 }
             });
+        });
 
         if toggle_active_group {
             self.active_group_expanded = !self.active_group_expanded;
@@ -2535,7 +2540,7 @@ fn render_single_task_row(
         });
 
         let resp = row.response();
-        if resp.clicked() {
+        if resp.clicked() || resp.secondary_clicked() {
             *next_selected = Some(row_data.key);
         }
         resp.context_menu(|ui| {
