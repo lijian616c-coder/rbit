@@ -426,12 +426,13 @@ chrome.downloads.onCreated.addListener(async (item) => {
     const ext = extractExtFromUrlOrName(url, item.filename);
     const allowedExts = parseExtSet(settings.interceptExts);
     const minBytes = Math.max(0, Number(settings.minSizeMB || 0)) * 1024 * 1024;
+    const isTorrentMime = String(item.mime || "").toLowerCase().includes("bittorrent");
 
     const sizeMatched =
       minBytes > 0 && item.fileSize > 0 && item.fileSize >= minBytes;
     const extMatched = ext && allowedExts.has(ext);
 
-    if (!settings.interceptAll && !extMatched && !sizeMatched) {
+    if (!settings.interceptAll && !extMatched && !sizeMatched && !isTorrentMime) {
       return;
     }
 

@@ -21,7 +21,8 @@ use crate::bridge::spawn_bridge_server;
 use crate::config::AppConfig;
 use crate::format::kib_to_bps;
 use crate::http_dl::{
-    HttpManager, HttpRequestHeaders, HttpTaskSnapshot, HttpTaskStatus, is_probable_torrent_url,
+    HttpAddOutcome, HttpManager, HttpRequestHeaders, HttpTaskSnapshot, HttpTaskStatus,
+    fetch_torrent_bytes, is_probable_torrent_url,
 };
 use crate::trackers::{
     TrackerSyncResult, fetch_public_trackers, load_cached_or_fallback, merge_trackers, to_url_set,
@@ -1143,7 +1144,13 @@ async fn run_engine_loop(
                             } else {
                                 Vec::new()
                             };
-                            let final_url = prepare_magnet_url(&raw_trimmed, &active_trackers);
+                            let is_http_torrent_url = raw_trimmed.starts_with("http://")
+                                || raw_trimmed.starts_with("https://");
+                            let final_url = if is_http_torrent_url {
+                                raw_trimmed.clone()
+                            } else {
+                                prepare_magnet_url(&raw_trimmed, &active_trackers)
+                            };
                             let pending_id = next_pending_id;
                             next_pending_id += 1;
                             let short_label = if raw_trimmed.len() > 48 {
@@ -1158,6 +1165,7 @@ async fn run_engine_loop(
                             push_toast(&snapshot, &repaint_ctx, false, "正在解析磁力/种子元数据...");
 
                             let sess = session.clone();
+                            let client_clone = http_client.clone();
                             let snap = snapshot.clone();
                             let rctx = repaint_ctx.clone();
                             let p_list = pending_adds.clone();
@@ -1171,11 +1179,21 @@ async fn run_engine_loop(
                                     trackers: trackers_opt,
                                     ..Default::default()
                                 };
-                                let res = sess.add_torrent(AddTorrent::from_url(final_url), Some(opts)).await;
+                                // HTTP(S) .torrent 链接统一携带浏览器 Cookie/Referer/UA 在内存中拉取字节后直接开下正片
+                                let add_res = if is_http_torrent_url {
+                                    match fetch_torrent_bytes(&client_clone, &final_url, &headers).await {
+                                        Ok(bytes) => {
+                                            sess.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    sess.add_torrent(AddTorrent::from_url(final_url), Some(opts)).await
+                                };
                                 if let Ok(mut p) = p_list.write() {
                                     p.retain(|x| x.id != pending_id);
                                 }
-                                match res {
+                                match add_res {
                                     Ok(AddTorrentResponse::Added(_, handle)) => {
                                         let name = handle.name().unwrap_or_else(|| handle.info_hash().as_string());
                                         push_toast(&snap, &rctx, false, format!("已添加 BT 任务：{name}"));
@@ -1226,12 +1244,15 @@ async fn run_engine_loop(
                             });
                         } else {
                             let target_dir = output_folder
+                                .clone()
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| config.download_dir.clone());
                             let threads = http_threads.unwrap_or(config.http_threads).clamp(1, 32);
                             let resolve_html =
                                 resolve_html_image.unwrap_or(config.resolve_html_image);
+                            let allow_torrent_handoff = mode == AddLinkMode::Auto;
                             let hmgr = http_mgr.clone();
+                            let tx_cmd = self_tx.clone();
                             let snap = snapshot.clone();
                             let rctx = repaint_ctx.clone();
 
@@ -1247,11 +1268,26 @@ async fn run_engine_loop(
                                         headers,
                                         suggested_filename,
                                         resolve_html,
+                                        allow_torrent_handoff,
                                     )
                                     .await
                                 {
-                                    Ok((_, name)) => {
+                                    Ok(HttpAddOutcome::AddedHttp { filename: name, .. }) => {
                                         push_toast(&snap, &rctx, false, format!("已添加 HTTP 直链：{name}"));
+                                    }
+                                    Ok(HttpAddOutcome::HandoffTorrent { filename, bytes }) => {
+                                        push_toast(
+                                            &snap,
+                                            &rctx,
+                                            false,
+                                            format!("识别到种子响应（{filename}），自动转 BT 直接下载内容..."),
+                                        );
+                                        let _ = tx_cmd.send(EngineCommand::AddTorrentFile {
+                                            filename,
+                                            bytes,
+                                            output_folder,
+                                            paused,
+                                        });
                                     }
                                     Err(e) => {
                                         push_toast(&snap, &rctx, true, format!("添加 HTTP 任务失败：{e:#}"));

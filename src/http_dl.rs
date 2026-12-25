@@ -26,6 +26,67 @@ const MIN_SPLIT_SIZE: u64 = 1024 * 1024; // 1 MiB
 /// 单个分片网络写缓冲刷新粒度
 const FLUSH_THRESHOLD_BYTES: usize = 256 * 1024; // 256 KiB
 
+const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 上限
+
+#[derive(Debug)]
+pub enum HttpAddOutcome {
+    AddedHttp {
+        #[allow(dead_code)]
+        id: u64,
+        filename: String,
+    },
+    HandoffTorrent {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+}
+
+pub fn is_torrent_content_type(ct: Option<&str>) -> bool {
+    ct.is_some_and(|c| {
+        let lower = c.to_ascii_lowercase();
+        lower.contains("application/x-bittorrent") || lower.contains("application/bittorrent")
+    })
+}
+
+fn filename_looks_like_torrent(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.trim().to_ascii_lowercase().ends_with(".torrent"))
+}
+
+/// 携带浏览器 Cookie / Referer / UA 直接在内存中拉取 .torrent 种子字节（不落地临时文件）
+pub async fn fetch_torrent_bytes(
+    client: &Client,
+    url: &str,
+    headers: &HttpRequestHeaders,
+) -> anyhow::Result<Vec<u8>> {
+    let resp = apply_extra_headers(client.get(url.trim()), headers)
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .with_context(|| format!("拉取种子文件失败: {url}"))?;
+
+    if !resp.status().is_success() {
+        bail!("拉取种子文件返回 HTTP {}", resp.status());
+    }
+
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_TORRENT_BYTES
+    {
+        bail!("种子文件体积异常过大 ({len} bytes)");
+    }
+
+    let bytes = resp.bytes().await.context("读取种子响应内容失败")?;
+    if bytes.is_empty() {
+        bail!("服务器返回的种子内容为空");
+    }
+    if bytes.len() > MAX_TORRENT_BYTES {
+        bail!("种子文件体积超出安全上限 ({} bytes)", bytes.len());
+    }
+    if bytes[0] != b'd' {
+        bail!("服务器返回的不是有效的 .torrent 种子文件（可能需要先在浏览器登录或刷新页面）");
+    }
+    Ok(bytes.to_vec())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpSegmentState {
     pub index: usize,
@@ -439,7 +500,7 @@ impl HttpManager {
         (out, total_dl_bps)
     }
 
-    /// 添加一个新的 HTTP/HTTPS 直链下载任务（自动探测大小/文件名/Range 支持，必要时自动穿透 HTML 二级页提取原图）
+    /// 添加一个新的 HTTP/HTTPS 直链下载任务（自动探测大小/文件名/Range 支持；必要时自动穿透二级画廊页提取原图，或遇到动态 .torrent 种子响应头时无缝转交 BT 引擎）
     #[allow(clippy::too_many_arguments)]
     pub async fn add_task(
         &self,
@@ -450,7 +511,8 @@ impl HttpManager {
         mut headers: HttpRequestHeaders,
         suggested_filename: Option<String>,
         resolve_html_image: bool,
-    ) -> anyhow::Result<(u64, String)> {
+        allow_torrent_handoff: bool,
+    ) -> anyhow::Result<HttpAddOutcome> {
         let parsed = Url::parse(url.trim()).context("无效的 HTTP/HTTPS 链接")?;
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("仅支持 http:// 或 https:// 协议链接");
@@ -513,6 +575,37 @@ impl HttpManager {
                 return Err(e);
             }
         };
+
+        // 若动态接口（如 download.php?id=123）返回了 application/x-bittorrent 或 .torrent 文件名，
+        // 直接带 Cookie 在内存中拉取种子字节并转交 BT 引擎开下正片，不留 .torrent 垃圾文件！
+        let looks_like_torrent = allow_torrent_handoff
+            && probe.total_bytes.is_none_or(|b| b <= MAX_TORRENT_BYTES as u64)
+            && (is_torrent_content_type(probe.content_type.as_deref())
+                || filename_looks_like_torrent(probe.filename.as_deref())
+                || filename_looks_like_torrent(suggested_filename.as_deref()));
+        if looks_like_torrent {
+            match fetch_torrent_bytes(&self.client, &probe.final_url, &headers).await {
+                Ok(bytes) => {
+                    if let Ok(mut g) = self.inner.write() {
+                        g.tasks.remove(&id);
+                        g.speeds.remove(&id);
+                    }
+                    self.save_state();
+                    let name = probe
+                        .filename
+                        .or(suggested_filename)
+                        .unwrap_or_else(|| "dynamic.torrent".to_string());
+                    tracing::info!("检测到动态种子响应 ({name})，已携带 Cookie 内存拉取并无缝转交 BT 引擎");
+                    return Ok(HttpAddOutcome::HandoffTorrent {
+                        filename: name,
+                        bytes,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("动态种子响应内存解析失败，回退普通 HTTP 下载: {e:#}");
+                }
+            }
+        }
 
         // 如果目标是画廊/图站二级预览网页（返回 text/html 且并非显式下载 .html 文件），自动穿透提取真正的高清原图
         let explicit_html_ext = {
@@ -627,7 +720,10 @@ impl HttpManager {
             self.start_workers(id).await?;
         }
 
-        Ok((id, final_name))
+        Ok(HttpAddOutcome::AddedHttp {
+            id,
+            filename: final_name,
+        })
     }
 
     pub async fn resume(&self, id: u64) -> anyhow::Result<()> {
@@ -1625,7 +1721,7 @@ mod tests {
 
         // 阶段一：4 线程开始下载，下载中途暂停并模拟退出
         let mgr1 = HttpManager::load_or_new(client.clone(), state_file.clone(), 0);
-        let (task_id, name) = mgr1
+        let HttpAddOutcome::AddedHttp { id: task_id, filename: name } = mgr1
             .add_task(
                 url,
                 tmp_dir.clone(),
@@ -1634,9 +1730,13 @@ mod tests {
                 HttpRequestHeaders::default(),
                 None,
                 true,
+                true,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("预期普通 HTTP 文件任务");
+        };
         assert_eq!(name, "test_archive.bin");
 
         // 等待至少写入一部分分片数据后立即暂停
@@ -1764,7 +1864,7 @@ mod tests {
         );
 
         let page_url = format!("http://{addr}/s/abc/4430909-1");
-        let (_, name) = mgr
+        let HttpAddOutcome::AddedHttp { filename: name, .. } = mgr
             .add_task(
                 page_url,
                 tmp_dir.clone(),
@@ -1773,9 +1873,13 @@ mod tests {
                 HttpRequestHeaders::default(),
                 None,
                 true,
+                true,
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("预期解析出画廊原图任务");
+        };
 
         // 应保留清晰的二级页编号并由 image/jpeg 自动补上 .jpg 后缀！
         assert_eq!(name, "4430909-1.jpg");
@@ -1793,5 +1897,136 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_torrent_url_with_cookie_auto_hands_off_to_bt() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let fake_torrent = b"d8:announce24:http://t.example/ann4:infod4:name4:testee".to_vec();
+        let torrent_for_srv = fake_torrent.clone();
+
+        let app = Router::new().route(
+            "/download.php",
+            get(move |hdrs: HeaderMap| {
+                let body = torrent_for_srv.clone();
+                async move {
+                    let ok_cookie = hdrs
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|c| c.contains("passkey=secret123"));
+                    if !ok_cookie {
+                        return (StatusCode::FORBIDDEN, "login required").into_response();
+                    }
+                    (
+                        [
+                            ("content-type", "application/x-bittorrent"),
+                            (
+                                "content-disposition",
+                                "attachment; filename=\"season1.torrent\"",
+                            ),
+                        ],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("rbit_dyn_torrent_{}", now_unix_secs()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mgr = HttpManager::load_or_new(client, tmp_dir.join("http_tasks.json"), 0);
+
+        let url = format!("http://{addr}/download.php?id=999");
+        let headers = HttpRequestHeaders {
+            cookie: Some("passkey=secret123".to_string()),
+            referer: Some(format!("http://{addr}/details.php?id=999")),
+            user_agent: None,
+        };
+
+        let outcome = mgr
+            .add_task(url, tmp_dir.clone(), 4, false, headers, None, true, true)
+            .await
+            .unwrap();
+
+        match outcome {
+            HttpAddOutcome::HandoffTorrent { filename, bytes } => {
+                assert_eq!(filename, "season1.torrent");
+                assert_eq!(bytes, fake_torrent);
+            }
+            HttpAddOutcome::AddedHttp { .. } => panic!("动态种子接口应自动转交 BT 引擎而非落盘"),
+        }
+
+        // 不应在 HTTP 列表残留任务，也不应在硬盘留下 .torrent 文件
+        let (snaps, _) = mgr.snapshot();
+        assert!(snaps.is_empty());
+        assert!(!tmp_dir.join("season1.torrent").exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_torrent_bytes_sends_cookie_and_validates_bencode() {
+        use axum::http::HeaderMap;
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/ok.torrent",
+                get(|hdrs: HeaderMap| async move {
+                    let has_ck = hdrs
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|c| c.contains("uid=42"));
+                    if has_ck {
+                        "d4:infod4:name1:aee"
+                    } else {
+                        "<html>login</html>"
+                    }
+                }),
+            )
+            .route("/html.torrent", get(|| async { "<html>403</html>" }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let ok_hdrs = HttpRequestHeaders {
+            cookie: Some("uid=42".to_string()),
+            ..Default::default()
+        };
+        let bytes = fetch_torrent_bytes(&client, &format!("http://{addr}/ok.torrent"), &ok_hdrs)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"d4:infod4:name1:aee");
+
+        // 无 Cookie 返回 HTML 登录页时应清晰报错而非静默损坏
+        let err = fetch_torrent_bytes(
+            &client,
+            &format!("http://{addr}/html.torrent"),
+            &HttpRequestHeaders::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("不是有效的 .torrent"));
+
+        srv.abort();
     }
 }
