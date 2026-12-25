@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>rbit 批量下载 — 按扩展名筛选资源</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #12161e;
+      color: #e6edf3;
+      font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+      font-size: 13px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .topbar {
+      background: #1a202c;
+      border-bottom: 1px solid #293345;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title-wrap { overflow: hidden; }
+    .title { font-size: 15px; font-weight: 700; margin-bottom: 3px; }
+    .subtitle {
+      font-size: 12px;
+      color: #8fa2bc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 660px;
+    }
+    .conn-badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .conn-badge.ok { background: #163d2d; color: #5ce6ad; border: 1px solid #266b4e; }
+    .conn-badge.err { background: #461c1c; color: #ff8c8c; border: 1px solid #7a2e2e; }
+
+    .filter-panel {
+      background: #161c26;
+      border-bottom: 1px solid #273142;
+      padding: 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .group-bar, .ext-bar, .search-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip {
+      background: #202837;
+      border: 1px solid #324059;
+      color: #c8d6e8;
+      border-radius: 16px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.12s;
+    }
+    .chip:hover { border-color: #4f8ef7; }
+    .chip.active {
+      background: #1d4f91;
+      border-color: #4f98ff;
+      color: #fff;
+      font-weight: 600;
+    }
+    .ext-chip {
+      background: #1b2230;
+      border: 1px solid #2f3b52;
+      color: #b8c7dc;
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: Consolas, "Microsoft YaHei UI", monospace;
+    }
+    .ext-chip.selected {
+      background: #154d39;
+      border-color: #36c68f;
+      color: #c8ffea;
+      font-weight: 600;
+    }
+    input[type="text"], input[type="number"] {
+      background: #0f131b;
+      border: 1px solid #2f3b52;
+      color: #e6edf3;
+      border-radius: 5px;
+      padding: 5px 9px;
+      font-size: 12px;
+    }
+    .btn-ghost {
+      background: #222b3b;
+      border: 1px solid #36455e;
+      color: #dce7f5;
+      border-radius: 5px;
+      padding: 5px 10px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .btn-ghost:hover { background: #2d394e; }
+
+    .list-wrap {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 16px;
+    }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: #171d28;
+      text-align: left;
+      padding: 7px 6px;
+      border-bottom: 1px solid #2c374b;
+      color: #9bb0cc;
+      font-size: 12px;
+    }
+    tbody td {
+      padding: 6px;
+      border-bottom: 1px solid #1e2533;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 12px;
+    }
+    tbody tr:hover { background: #1b2331; }
+    .tag-ext {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: #223047;
+      color: #7cc0ff;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+    }
+    .tag-kind {
+      color: #82d9b4;
+      font-size: 11px;
+    }
+    .url-cell { color: #8c9fb8; font-family: Consolas, monospace; font-size: 11px; }
+
+    .footer {
+      background: #1a202c;
+      border-top: 1px solid #293345;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .footer-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn-primary {
+      background: #2374e1;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 18px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary:hover { background: #2f85fa; }
+    .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+    .msg { font-size: 12px; color: #5ee3a8; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-wrap">
+      <div class="title">rbit 批量资源下载器</div>
+      <div id="pageInfo" class="subtitle">正在读取本页资源...</div>
+    </div>
+    <div id="connBadge" class="conn-badge err">检测 rbit 连接中...</div>
+  </div>
+
+  <div class="filter-panel">
+    <div class="group-bar" id="groupBar"></div>
+    <div class="ext-bar" id="extBar"></div>
+    <div class="search-bar">
+      <input type="text" id="customExtInput" placeholder="自定义扩展名筛选，如: mp4, zip, pdf, exe" style="width:270px" />
+      <input type="text" id="keywordInput" placeholder="按文件名或 URL 关键词过滤..." style="flex:1;min-width:180px" />
+      <button id="selectVisibleBtn" class="btn-ghost">全选当前筛选</button>
+      <button id="invertVisibleBtn" class="btn-ghost">反选当前</button>
+      <button id="clearSelBtn" class="btn-ghost">清空已选</button>
+    </div>
+  </div>
+
+  <div class="list-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:34px"><input type="checkbox" id="masterCheck" /></th>
+          <th style="width:76px">扩展名</th>
+          <th style="width:72px">来源</th>
+          <th style="width:230px">名称 / 描述</th>
+          <th>完整链接 URL</th>
+        </tr>
+      </thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </div>
+
+  <div class="footer">
+    <div class="footer-left">
+      <label style="display:flex;align-items:center;gap:5px;cursor:pointer;color:#7ee6ba;" title="适用于画廊/漫画/壁纸站：链接指向大图预览页时自动穿透提取真正的高清原图并补全扩展名">
+        <input type="checkbox" id="resolveHtmlCheck" checked /> 穿透二级页抓原图
+      </label>
+      <span>线程:</span>
+      <input type="number" id="threadsInput" value="8" min="1" max="32" style="width:52px" />
+      <span>目录(可选):</span>
+      <input type="text" id="outputDirInput" placeholder="留空用 rbit 默认目录" style="width:185px" />
+      <span id="statusMsg" class="msg"></span>
+    </div>
+    <button id="sendBtn" class="btn-primary" disabled>发送到 rbit 下载 (0)</button>
+  </div>
+
+  <script src="batch.js"></script>
+</body>
+</html>

@@ -1,0 +1,204 @@
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+/// 默认公共 Tracker 订阅源（优先国内可直连的 CDN / 镜像，兜底 GitHub 原始源）
+pub fn default_tracker_list_urls() -> Vec<String> {
+    vec![
+        "https://cf.trackerslist.com/best.txt".to_string(),
+        "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt".to_string(),
+        "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
+            .to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 默认下载保存目录
+    pub download_dir: PathBuf,
+    /// HTTP/HTTPS 单文件默认并发分片线程数（1~32）
+    pub http_threads: usize,
+    /// 开启浏览器扩展本地桥接服务（仅监听 127.0.0.1，用于网页接管与右键下载）
+    pub bridge_enabled: bool,
+    /// 浏览器桥接服务本地端口
+    pub bridge_port: u16,
+    /// 智能穿透 HTML 二级页面自动提取原图（适用于画廊/图站/壁纸站缩略图链接）
+    pub resolve_html_image: bool,
+    /// 视频站点默认画质预设 ("best" | "1080p" | "720p" | "audio_mp3")
+    pub video_quality: String,
+    /// 手动粘贴视频链接时可选读取的浏览器 Cookie ("none" | "edge" | "chrome" | "firefox")
+    pub video_cookies_browser: String,
+    /// 微信视频号本地代理端口（默认 2023）
+    pub wx_proxy_port: u16,
+    /// 微信视频号本地管理面板端口（默认 2022）
+    pub wx_api_port: u16,
+    /// BT 监听端口（0 表示自动随机端口）
+    pub listen_port: u16,
+    /// 开启 UPnP 自动端口映射
+    pub enable_upnp: bool,
+    /// 开启 uTP (UDP) 传输支持
+    pub enable_utp: bool,
+    /// 开启 DHT 分布式网络
+    pub enable_dht: bool,
+    /// 仅使用 IPv4（默认 false，推荐双栈以获得 IPv6 加速）
+    pub ipv4_only: bool,
+    /// 全局下载限速（KiB/s，0 = 不限速）
+    pub download_limit_kib: u32,
+    /// 全局上传限速（KiB/s，0 = 不限速）
+    pub upload_limit_kib: u32,
+    /// 单任务最大连接 Peer 数（0 = 使用引擎默认）
+    pub peer_limit: usize,
+    /// 启动时自动拉取最新公共 Tracker
+    pub auto_update_trackers: bool,
+    /// 添加任务时自动注入公共 + 自定义 Tracker
+    pub auto_inject_trackers: bool,
+    /// 公共 Tracker 订阅 URL 列表
+    pub tracker_list_urls: Vec<String>,
+    /// 用户自定义追加的 Tracker 列表
+    pub custom_trackers: Vec<String>,
+    /// 深色主题
+    pub dark_mode: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let download_dir = if let Some(portable_root) = Self::portable_root_dir() {
+            portable_root.join("downloads")
+        } else {
+            dirs::download_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("rbit-downloads")
+        };
+        Self {
+            download_dir,
+            http_threads: 8,
+            bridge_enabled: true,
+            bridge_port: 16800,
+            resolve_html_image: true,
+            video_quality: "best".to_string(),
+            video_cookies_browser: "none".to_string(),
+            wx_proxy_port: 2023,
+            wx_api_port: 2022,
+            listen_port: 6881,
+            enable_upnp: true,
+            enable_utp: true,
+            enable_dht: true,
+            ipv4_only: false,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            peer_limit: 128,
+            auto_update_trackers: true,
+            auto_inject_trackers: true,
+            tracker_list_urls: default_tracker_list_urls(),
+            custom_trackers: Vec::new(),
+            dark_mode: true,
+        }
+    }
+}
+
+impl AppConfig {
+    /// 检测绿色便携模式：若 exe 同级存在 `portable.flag` 或 `data` 目录，则全部数据留在软件目录内
+    pub fn portable_root_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        if dir.join("portable.flag").exists() || dir.join("data").is_dir() {
+            Some(dir.to_path_buf())
+        } else {
+            None
+        }
+    }
+
+    pub fn is_portable() -> bool {
+        Self::portable_root_dir().is_some()
+    }
+
+    /// 配置目录（便携模式为 `<exe_dir>/data`，否则为 `%APPDATA%\rbit`）
+    pub fn config_dir() -> PathBuf {
+        if let Some(root) = Self::portable_root_dir() {
+            root.join("data")
+        } else {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("rbit")
+        }
+    }
+
+    /// 本地数据目录（便携模式为 `<exe_dir>/data`，否则为 `%LOCALAPPDATA%\rbit`）
+    pub fn data_dir() -> PathBuf {
+        if let Some(root) = Self::portable_root_dir() {
+            root.join("data")
+        } else {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("rbit")
+        }
+    }
+
+    pub fn config_file_path() -> PathBuf {
+        Self::config_dir().join("config.json")
+    }
+
+    pub fn session_persistence_dir() -> PathBuf {
+        Self::data_dir().join("session")
+    }
+
+    pub fn dht_persistence_file() -> PathBuf {
+        Self::data_dir().join("dht.json")
+    }
+
+    pub fn trackers_cache_file() -> PathBuf {
+        Self::data_dir().join("trackers_cache.txt")
+    }
+
+    pub fn http_tasks_file() -> PathBuf {
+        Self::data_dir().join("http_tasks.json")
+    }
+
+    pub fn video_tasks_file() -> PathBuf {
+        Self::data_dir().join("video_tasks.json")
+    }
+
+    pub fn tools_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            return dir.join("tools");
+        }
+        Self::data_dir().join("tools")
+    }
+
+    pub fn load_or_default() -> Self {
+        let path = Self::config_file_path();
+        if !path.exists() {
+            let cfg = Self::default();
+            let _ = cfg.save();
+            return cfg;
+        }
+        match std::fs::read_to_string(&path)
+            .with_context(|| format!("读取配置失败: {}", path.display()))
+            .and_then(|s| serde_json::from_str::<Self>(&s).context("解析 config.json 失败"))
+        {
+            Ok(mut cfg) => {
+                cfg.http_threads = cfg.http_threads.clamp(1, 32);
+                cfg
+            }
+            Err(e) => {
+                tracing::warn!("加载配置失败，回退默认配置: {e:#}");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let dir = Self::config_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+        let path = Self::config_file_path();
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, json)
+            .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
+        Ok(())
+    }
+}

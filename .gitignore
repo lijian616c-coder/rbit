@@ -1,0 +1,19 @@
+# Rust build artifacts & local host toolchain override
+/target/
+/rust-toolchain.toml
+**/*.rs.bk
+
+# Portable runtime data, downloads & third-party binaries
+/data/
+/downloads/
+/tools/
+/dist/
+portable.flag
+*.rbitpart
+*.log
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

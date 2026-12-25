@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>rbit 下载助手</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 380px;
+      background: #141820;
+      color: #e6edf3;
+      font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+      font-size: 13px;
+      padding: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #262e3d;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .dot.ok { background: #38d39f; box-shadow: 0 0 8px #38d39f88; }
+    .dot.err { background: #ff5f5f; }
+    .status-text { font-size: 12px; color: #9fb0c7; }
+    .card {
+      background: #1c222e;
+      border: 1px solid #2a3345;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      font-weight: 600;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: #c9d6e8;
+    }
+    .btn {
+      background: #2374e1;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      width: 100%;
+    }
+    .btn:hover { background: #2e84f5; }
+    .btn-sm {
+      background: #293448;
+      color: #dbe7f5;
+      border: 1px solid #394863;
+      border-radius: 5px;
+      padding: 4px 9px;
+      cursor: pointer;
+      font-size: 12px;
+      width: auto;
+    }
+    .btn-sm:hover { background: #364561; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    input[type="number"], input[type="text"], textarea {
+      background: #11151d;
+      border: 1px solid #2f3a4f;
+      color: #e6edf3;
+      border-radius: 5px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+    textarea { width: 100%; resize: vertical; min-height: 52px; font-family: Consolas, monospace; }
+    .media-list {
+      max-height: 150px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .media-item {
+      background: #141923;
+      border: 1px solid #273144;
+      border-radius: 6px;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .media-info { overflow: hidden; flex: 1; }
+    .media-url {
+      font-size: 11px;
+      color: #a9bbd3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .media-meta { font-size: 11px; color: #67d4a5; margin-bottom: 2px; }
+    .empty { color: #7e8da3; font-size: 12px; text-align: center; padding: 8px 0; }
+    .toast {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #5ee3a8;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <span id="statusDot" class="dot err"></span>
+      <span>rbit 下载助手</span>
+    </div>
+    <span id="statusText" class="status-text">检测连接中...</span>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px;">
+      <select id="videoQuality" style="background:#11151d;border:1px solid #2f3a4f;color:#e6edf3;border-radius:5px;padding:6px;font-size:12px;">
+        <option value="best">最高画质 MP4</option>
+        <option value="1080p">最高 1080P</option>
+        <option value="720p">最高 720P</option>
+        <option value="audio_mp3">仅提取 MP3</option>
+      </select>
+      <button id="downloadVideoPageBtn" class="btn" style="background:#d96b27;flex:1;">下载当前页视频 (B站/抖音/YT)</button>
+    </div>
+    <button id="scanPageBtn" class="btn">扫描本页全部链接（自选扩展名批量下载）</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>本页嗅探到的音视频流</span>
+      <span id="mediaCount" class="status-text">0 条</span>
+    </div>
+    <div id="mediaList" class="media-list">
+      <div class="empty">当前页面暂未感应到媒体流（播放视频后自动出现）</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span>网页感应设置（自动接管下载）</span></div>
+    <div class="row">
+      <label><input type="checkbox" id="autoIntercept" /> 开启自动接管浏览器下载</label>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="interceptAll" /> 接管全部文件（忽略下方扩展名限制）</label>
+    </div>
+    <div class="row">
+      <span>本地桥接端口</span>
+      <input type="number" id="port" min="1024" max="65535" style="width:86px" />
+      <span>HTTP 线程</span>
+      <input type="number" id="httpThreads" min="1" max="32" style="width:62px" />
+    </div>
+    <div style="margin-bottom:4px;color:#9fb0c7;font-size:12px;">自动接管的扩展名（逗号分隔）：</div>
+    <textarea id="interceptExts"></textarea>
+    <div class="row" style="margin-top:8px;margin-bottom:0;justify-content:flex-end;">
+      <button id="saveBtn" class="btn-sm">保存设置</button>
+    </div>
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
