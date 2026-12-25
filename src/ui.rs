@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -12,6 +13,7 @@ use crate::engine::{
 use crate::format::{format_bytes, format_eta, format_ratio, format_speed};
 use crate::http_dl::{HttpRequestHeaders, HttpTaskSnapshot};
 use crate::trackers::parse_tracker_lines;
+use crate::tray::{TrayAction, TrayController};
 use crate::video_dl::VideoTaskSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,14 @@ pub struct RbitApp {
     delete_dialog: Option<DeleteConfirmDialog>,
     settings_dialog: SettingsDialog,
     wechat_dialog_open: bool,
+    tray: Option<TrayController>,
+    was_minimized: bool,
+    restore_grace_until: Option<Instant>,
+    exit_confirm_open: bool,
+    allow_close: bool,
+    active_group_expanded: bool,
+    completed_group_expanded: bool,
+    last_tray_tooltip_update: Instant,
 }
 
 impl RbitApp {
@@ -117,6 +127,14 @@ impl RbitApp {
             draft: config.clone(),
         };
 
+        let tray = match TrayController::new(cc, engine.sender()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!("初始化系统托盘失败，将退回普通窗口模式: {e:#}");
+                None
+            }
+        };
+
         Self {
             config,
             engine,
@@ -131,6 +149,101 @@ impl RbitApp {
             delete_dialog: None,
             settings_dialog,
             wechat_dialog_open: false,
+            tray,
+            was_minimized: false,
+            restore_grace_until: None,
+            exit_confirm_open: false,
+            allow_close: false,
+            active_group_expanded: true,
+            completed_group_expanded: false,
+            last_tray_tooltip_update: Instant::now(),
+        }
+    }
+
+    fn handle_window_and_tray(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
+        // 1. 先消费托盘事件（左键恢复主窗口 / 右键退出）
+        let actions = self
+            .tray
+            .as_mut()
+            .map(|t| t.drain_actions())
+            .unwrap_or_default();
+        let mut restored_this_frame = false;
+        for act in actions {
+            match act {
+                TrayAction::ShowWindow => {
+                    if let Some(tray) = &self.tray {
+                        tray.show_window(ctx);
+                    }
+                    self.was_minimized = false;
+                    self.restore_grace_until = Some(Instant::now() + Duration::from_millis(500));
+                    restored_this_frame = true;
+                }
+                TrayAction::Quit => {
+                    self.allow_close = true;
+                    self.exit_confirm_open = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // 2. 拦截点击窗口关闭按钮 (X)，弹出退出确认提示
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let tray_force_quit = self.tray.as_ref().is_some_and(|t| t.should_force_quit());
+        if close_requested && !self.allow_close && !tray_force_quit && self.config.confirm_on_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exit_confirm_open = true;
+            if let Some(tray) = &self.tray
+                && tray.is_hidden()
+            {
+                tray.show_window(ctx);
+                self.restore_grace_until = Some(Instant::now() + Duration::from_millis(500));
+                restored_this_frame = true;
+            }
+        }
+
+        // 3. 检测窗口最小化并自动缩小到右下角系统托盘
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let in_restore_grace = self
+            .restore_grace_until
+            .is_some_and(|until| Instant::now() < until);
+        if !restored_this_frame
+            && !in_restore_grace
+            && is_minimized
+            && !self.was_minimized
+            && self.config.minimize_to_tray
+            && let Some(tray) = &self.tray
+            && !tray.is_hidden()
+        {
+            tray.hide_to_tray(ctx);
+        }
+        self.was_minimized = is_minimized;
+
+        // 4. 定期刷新托盘鼠标悬停提示（显示活跃下载数与实时速率）
+        if self.last_tray_tooltip_update.elapsed() >= Duration::from_secs(1) {
+            self.last_tray_tooltip_update = Instant::now();
+            if let Some(tray) = &mut self.tray {
+                let active_cnt = snap
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            TaskStatusKind::Downloading
+                                | TaskStatusKind::Initializing
+                                | TaskStatusKind::Merging
+                        )
+                    })
+                    .count();
+                let tip = if active_cnt > 0 {
+                    format!(
+                        "rbit — 正在下载 ({active_cnt}) ↓ {}",
+                        format_speed(snap.global.download_speed_bps)
+                    )
+                } else {
+                    "rbit — 纯净 Rust 下载器（左键恢复主窗口）".to_string()
+                };
+                tray.update_tooltip(&tip);
+            }
         }
     }
 
@@ -205,6 +318,7 @@ impl RbitApp {
         if self.add_dialog.open
             || self.settings_dialog.open
             || self.wechat_dialog_open
+            || self.exit_confirm_open
             || self.delete_dialog.is_some()
             || ctx.egui_wants_keyboard_input()
         {
@@ -224,7 +338,7 @@ impl RbitApp {
         });
 
         if del_pressed {
-            let visible: Vec<TaskKey> = self.filtered_tasks(snap).iter().map(|t| t.key).collect();
+            let visible = self.visible_task_keys(snap);
             let pos = visible.iter().position(|k| *k == sel_key);
 
             if shift_held {
@@ -264,6 +378,25 @@ impl RbitApp {
         }
     }
 
+    fn use_grouped_view(&self) -> bool {
+        self.filter == CategoryFilter::All && self.search_query.trim().is_empty()
+    }
+
+    fn visible_task_keys(&self, snap: &EngineSnapshot) -> Vec<TaskKey> {
+        let rows = self.filtered_tasks(snap);
+        if !self.use_grouped_view() {
+            return rows.iter().map(|t| t.key).collect();
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        if self.active_group_expanded {
+            out.extend(rows.iter().filter(|t| !t.finished).map(|t| t.key));
+        }
+        if self.completed_group_expanded {
+            out.extend(rows.iter().filter(|t| t.finished).map(|t| t.key));
+        }
+        out
+    }
+
     fn filtered_tasks<'a>(&self, snap: &'a EngineSnapshot) -> Vec<&'a TaskRowView> {
         let q = self.search_query.trim().to_ascii_lowercase();
         snap.tasks
@@ -276,7 +409,12 @@ impl RbitApp {
             })
             .filter(|t| match self.filter {
                 CategoryFilter::All => true,
-                CategoryFilter::Downloading => t.status == TaskStatusKind::Downloading,
+                CategoryFilter::Downloading => matches!(
+                    t.status,
+                    TaskStatusKind::Downloading
+                        | TaskStatusKind::Initializing
+                        | TaskStatusKind::Merging
+                ),
                 CategoryFilter::Seeding => t.status == TaskStatusKind::Seeding,
                 CategoryFilter::Completed => t.finished,
                 CategoryFilter::Paused => t.status == TaskStatusKind::Paused,
@@ -427,7 +565,14 @@ impl RbitApp {
         let downloading = snap
             .tasks
             .iter()
-            .filter(|t| t.status == TaskStatusKind::Downloading)
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    TaskStatusKind::Downloading
+                        | TaskStatusKind::Initializing
+                        | TaskStatusKind::Merging
+                )
+            })
             .count();
         let seeding = snap
             .tasks
@@ -468,9 +613,9 @@ impl RbitApp {
 
         let items = [
             (CategoryFilter::All, format!("全部 ({total})")),
-            (CategoryFilter::Downloading, format!("下载中 ({downloading})")),
-            (CategoryFilter::Seeding, format!("做种中 ({seeding})")),
+            (CategoryFilter::Downloading, format!("正在下载 ({downloading})")),
             (CategoryFilter::Completed, format!("已完成 ({completed})")),
+            (CategoryFilter::Seeding, format!("做种中 ({seeding})")),
             (CategoryFilter::Paused, format!("已暂停 ({paused})")),
             (CategoryFilter::Errored, format!("出错 ({errored})")),
         ];
@@ -575,6 +720,20 @@ impl RbitApp {
 
         let mut next_selected = self.selected_task;
         let mut ctx_action: Option<RowContextAction> = None;
+        let use_groups = self.use_grouped_view();
+        let mut toggle_active_group = false;
+        let mut toggle_completed_group = false;
+
+        let active_rows: Vec<&TaskRowView> = if use_groups {
+            rows.iter().copied().filter(|t| !t.finished).collect()
+        } else {
+            Vec::new()
+        };
+        let completed_rows: Vec<&TaskRowView> = if use_groups {
+            rows.iter().copied().filter(|t| t.finished).collect()
+        } else {
+            Vec::new()
+        };
 
         TableBuilder::new(ui)
             .id_salt("rbit_main_task_table")
@@ -611,157 +770,184 @@ impl RbitApp {
                 }
             })
             .body(|mut body| {
-                for row_data in rows {
-                    let is_selected = self.selected_task == Some(row_data.key);
-                    body.row(26.0, |mut row| {
-                        row.set_selected(is_selected);
-
+                if use_groups {
+                    // 分组 1：正在下载（含排队/解析/暂停/出错等未完成任务，默认展开）
+                    let active_total_bytes: u64 = active_rows.iter().map(|r| r.total_bytes).sum();
+                    let active_speed_bps: u64 =
+                        active_rows.iter().map(|r| r.download_speed_bps).sum();
+                    let active_expanded = self.active_group_expanded;
+                    body.row(28.0, |mut row| {
                         row.col(|ui| {
-                            let badge_color = match row_data.protocol {
-                                TaskProtocol::Bt => Color32::from_rgb(95, 165, 255),
-                                TaskProtocol::Http => Color32::from_rgb(65, 205, 170),
-                                TaskProtocol::Video => Color32::from_rgb(245, 130, 75),
-                            };
+                            let arrow = if active_expanded { "▼" } else { "▶" };
                             ui.colored_label(
-                                badge_color,
-                                RichText::new(row_data.protocol.label()).strong().small(),
+                                Color32::from_rgb(80, 175, 255),
+                                RichText::new(arrow).strong(),
                             );
                         });
                         row.col(|ui| {
-                            ui.add(egui::Label::new(&row_data.name).truncate());
+                            let hint = if active_expanded { "点击折叠" } else { "点击展开" };
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(80, 175, 255),
+                                    RichText::new(format!("正在下载 ({})", active_rows.len()))
+                                        .strong(),
+                                );
+                                ui.label(RichText::new(format!("· {hint}")).small().weak());
+                            });
                         });
                         row.col(|ui| {
-                            if row_data.total_bytes == 0 && !row_data.finished {
-                                ui.label(RichText::new("未知").weak());
+                            if active_total_bytes > 0 {
+                                ui.label(RichText::new(format_bytes(active_total_bytes)).weak());
                             } else {
-                                ui.label(format_bytes(row_data.total_bytes));
-                            }
-                        });
-                        row.col(|ui| {
-                            let frac = row_data.progress_fraction();
-                            let pct_text = format!("{:.1}%", frac * 100.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(pct_text)
-                                    .desired_height(16.0),
-                            );
-                        });
-                        row.col(|ui| {
-                            let color = status_color(row_data.status);
-                            ui.colored_label(color, row_data.status.label_zh());
-                        });
-                        row.col(|ui| {
-                            let text = format_speed(row_data.download_speed_bps);
-                            if row_data.download_speed_bps > 0 {
-                                ui.colored_label(Color32::from_rgb(80, 200, 120), text);
-                            } else {
-                                ui.label(RichText::new(text).weak());
-                            }
-                        });
-                        row.col(|ui| {
-                            if row_data.protocol != TaskProtocol::Bt {
                                 ui.label(RichText::new("-").weak());
-                            } else {
-                                let text = format_speed(row_data.upload_speed_bps);
-                                if row_data.upload_speed_bps > 0 {
-                                    ui.colored_label(Color32::from_rgb(95, 175, 255), text);
-                                } else {
-                                    ui.label(RichText::new(text).weak());
-                                }
                             }
                         });
                         row.col(|ui| {
-                            ui.label(&row_data.conn_summary);
-                        });
-                        row.col(|ui| {
-                            if row_data.finished {
-                                ui.label(RichText::new("已完成").weak());
+                            if active_rows.is_empty() {
+                                ui.label(RichText::new("暂无进行中任务").small().weak());
                             } else {
-                                ui.label(format_eta(row_data.eta_secs));
+                                ui.label(
+                                    RichText::new(format!("{} 项未完成", active_rows.len()))
+                                        .small()
+                                        .weak(),
+                                );
                             }
                         });
                         row.col(|ui| {
-                            if row_data.protocol != TaskProtocol::Bt {
+                            let st = if active_rows.is_empty() {
+                                "空闲"
+                            } else if active_expanded {
+                                "已展开"
+                            } else {
+                                "已折叠"
+                            };
+                            ui.label(RichText::new(st).small().weak());
+                        });
+                        row.col(|ui| {
+                            if active_speed_bps > 0 {
+                                ui.colored_label(
+                                    Color32::from_rgb(80, 200, 120),
+                                    RichText::new(format_speed(active_speed_bps)).strong(),
+                                );
+                            } else {
                                 ui.label(RichText::new("-").weak());
-                            } else {
-                                ui.label(format_ratio(
-                                    row_data.uploaded_bytes,
-                                    row_data.progress_bytes,
-                                ));
                             }
                         });
-
-                        let resp = row.response();
-                        if resp.clicked() {
-                            next_selected = Some(row_data.key);
+                        for _ in 0..4 {
+                            row.col(|ui| {
+                                ui.label(RichText::new("-").weak());
+                            });
                         }
-                        resp.context_menu(|ui| {
-                            if matches!(
-                                row_data.status,
-                                TaskStatusKind::Paused | TaskStatusKind::Error
-                            ) {
-                                let label = if row_data.protocol != TaskProtocol::Bt {
-                                    "继续下载 (断点续传)"
-                                } else {
-                                    "继续任务"
-                                };
-                                if ui.button(label).clicked() {
-                                    ctx_action = Some(RowContextAction::Resume(row_data.key));
-                                    ui.close();
-                                }
-                            } else if row_data.status != TaskStatusKind::Completed
-                                && ui.button("暂停任务").clicked()
-                            {
-                                ctx_action = Some(RowContextAction::Pause(row_data.key));
-                                ui.close();
-                            }
+                        if row
+                            .response()
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            toggle_active_group = true;
+                        }
+                    });
 
-                            if ui.button("打开保存目录").clicked() {
-                                ctx_action = Some(RowContextAction::OpenFolder(
-                                    row_data.output_folder.clone(),
-                                ));
-                                ui.close();
-                            }
+                    if active_expanded {
+                        for row_data in &active_rows {
+                            render_single_task_row(
+                                &mut body,
+                                row_data,
+                                self.selected_task,
+                                &mut next_selected,
+                                &mut ctx_action,
+                            );
+                        }
+                    }
 
-                            match row_data.protocol {
-                                TaskProtocol::Bt => {
-                                    if ui.button("复制磁力链接").clicked() {
-                                        ctx_action = Some(RowContextAction::CopyMagnet(
-                                            row_data.source_id.clone(),
-                                            row_data.name.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("复制 InfoHash").clicked() {
-                                        ctx_action = Some(RowContextAction::CopyText(
-                                            row_data.source_id.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                }
-                                TaskProtocol::Http | TaskProtocol::Video => {
-                                    if ui.button("复制源链接").clicked() {
-                                        ctx_action = Some(RowContextAction::CopyText(
-                                            row_data.source_id.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-
-                            if ui.button("删除任务...").clicked() {
-                                ctx_action = Some(RowContextAction::AskDelete(
-                                    row_data.key,
-                                    row_data.name.clone(),
-                                ));
-                                ui.close();
+                    // 分组 2：已完成（默认直接折叠，点击整行即可展开/收起）
+                    let completed_total_bytes: u64 =
+                        completed_rows.iter().map(|r| r.total_bytes).sum();
+                    let completed_expanded = self.completed_group_expanded;
+                    body.row(28.0, |mut row| {
+                        row.col(|ui| {
+                            let arrow = if completed_expanded { "▼" } else { "▶" };
+                            ui.colored_label(
+                                Color32::from_rgb(80, 200, 120),
+                                RichText::new(arrow).strong(),
+                            );
+                        });
+                        row.col(|ui| {
+                            let hint = if completed_expanded { "点击折叠" } else { "点击展开" };
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(80, 200, 120),
+                                    RichText::new(format!("已完成 ({})", completed_rows.len()))
+                                        .strong(),
+                                );
+                                ui.label(RichText::new(format!("· {hint}")).small().weak());
+                            });
+                        });
+                        row.col(|ui| {
+                            if completed_total_bytes > 0 {
+                                ui.label(RichText::new(format_bytes(completed_total_bytes)).weak());
+                            } else {
+                                ui.label(RichText::new("-").weak());
                             }
                         });
+                        row.col(|ui| {
+                            if completed_rows.is_empty() {
+                                ui.label(RichText::new("暂无已完成任务").small().weak());
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("共 {} 项已就绪", completed_rows.len()))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                        });
+                        row.col(|ui| {
+                            let st = if completed_expanded { "已展开" } else { "已折叠" };
+                            ui.label(RichText::new(st).small().weak());
+                        });
+                        for _ in 0..5 {
+                            row.col(|ui| {
+                                ui.label(RichText::new("-").weak());
+                            });
+                        }
+                        if row
+                            .response()
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            toggle_completed_group = true;
+                        }
                     });
+
+                    if completed_expanded {
+                        for row_data in &completed_rows {
+                            render_single_task_row(
+                                &mut body,
+                                row_data,
+                                self.selected_task,
+                                &mut next_selected,
+                                &mut ctx_action,
+                            );
+                        }
+                    }
+                } else {
+                    for row_data in rows {
+                        render_single_task_row(
+                            &mut body,
+                            row_data,
+                            self.selected_task,
+                            &mut next_selected,
+                            &mut ctx_action,
+                        );
+                    }
                 }
             });
+
+        if toggle_active_group {
+            self.active_group_expanded = !self.active_group_expanded;
+        }
+        if toggle_completed_group {
+            self.completed_group_expanded = !self.completed_group_expanded;
+        }
 
         if next_selected != self.selected_task {
             self.select_task(next_selected);
@@ -1812,6 +1998,18 @@ impl RbitApp {
                                 }
                             });
 
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_dialog.draft.minimize_to_tray,
+                                    "最小化时自动缩小到右下角系统托盘",
+                                );
+                                ui.checkbox(
+                                    &mut self.settings_dialog.draft.confirm_on_exit,
+                                    "点击关闭按钮 (X) 时弹出退出确认提示",
+                                );
+                            });
+
                             ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(6.0);
@@ -2120,6 +2318,105 @@ impl RbitApp {
                 });
             self.wechat_dialog_open = open;
         }
+
+        // 5. 点击关闭按钮 (X) 退出确认对话框
+        if self.exit_confirm_open {
+            let active_cnt = snap
+                .tasks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        TaskStatusKind::Downloading
+                            | TaskStatusKind::Initializing
+                            | TaskStatusKind::Merging
+                    )
+                })
+                .count();
+            let wx_running = snap.wechat.running;
+            let has_tray = self.tray.is_some();
+
+            let mut do_hide = false;
+            let mut do_quit = false;
+            let mut do_cancel = false;
+
+            egui::Window::new("退出提示")
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    if active_cnt > 0 {
+                        ui.colored_label(
+                            Color32::from_rgb(245, 190, 75),
+                            RichText::new(format!(
+                                "当前仍有 {active_cnt} 个任务正在下载/处理中，确定要退出 rbit 吗？"
+                            ))
+                            .strong(),
+                        );
+                    } else {
+                        ui.label(RichText::new("确定要退出 rbit 下载器吗？").strong());
+                    }
+
+                    if wx_running {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            Color32::from_rgb(245, 165, 85),
+                            "提示：微信视频号嗅探正在运行，退出时会自动停止并恢复原系统代理。",
+                        );
+                    }
+
+                    if has_tray {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "若选择「缩小到托盘」，程序会在右下角后台继续下载，并保持浏览器右键接管在线。",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(
+                                RichText::new("确认退出")
+                                    .strong()
+                                    .color(Color32::from_rgb(255, 115, 115)),
+                            )
+                            .clicked()
+                        {
+                            do_quit = true;
+                        }
+                        if has_tray
+                            && ui
+                                .button(RichText::new("缩小到托盘").strong())
+                                .clicked()
+                        {
+                            do_hide = true;
+                        }
+                        if ui.button("取消 (Esc)").clicked()
+                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            do_cancel = true;
+                        }
+                    });
+                });
+
+            if do_quit {
+                self.exit_confirm_open = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if do_hide {
+                self.exit_confirm_open = false;
+                if let Some(tray) = &self.tray {
+                    tray.hide_to_tray(ctx);
+                }
+            } else if do_cancel {
+                self.exit_confirm_open = false;
+            }
+        }
     }
 
     fn render_toasts(&self, ctx: &egui::Context, snap: &EngineSnapshot) {
@@ -2151,6 +2448,163 @@ impl RbitApp {
     }
 }
 
+fn render_single_task_row(
+    body: &mut egui_extras::TableBody<'_>,
+    row_data: &TaskRowView,
+    selected_task: Option<TaskKey>,
+    next_selected: &mut Option<TaskKey>,
+    ctx_action: &mut Option<RowContextAction>,
+) {
+    let is_selected = selected_task == Some(row_data.key);
+    body.row(26.0, |mut row| {
+        row.set_selected(is_selected);
+
+        row.col(|ui| {
+            let badge_color = match row_data.protocol {
+                TaskProtocol::Bt => Color32::from_rgb(95, 165, 255),
+                TaskProtocol::Http => Color32::from_rgb(65, 205, 170),
+                TaskProtocol::Video => Color32::from_rgb(245, 130, 75),
+            };
+            ui.colored_label(
+                badge_color,
+                RichText::new(row_data.protocol.label()).strong().small(),
+            );
+        });
+        row.col(|ui| {
+            ui.add(egui::Label::new(&row_data.name).truncate());
+        });
+        row.col(|ui| {
+            if row_data.total_bytes == 0 && !row_data.finished {
+                ui.label(RichText::new("未知").weak());
+            } else {
+                ui.label(format_bytes(row_data.total_bytes));
+            }
+        });
+        row.col(|ui| {
+            let frac = row_data.progress_fraction();
+            let pct_text = format!("{:.1}%", frac * 100.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .text(pct_text)
+                    .desired_height(16.0),
+            );
+        });
+        row.col(|ui| {
+            let color = status_color(row_data.status);
+            ui.colored_label(color, row_data.status.label_zh());
+        });
+        row.col(|ui| {
+            let text = format_speed(row_data.download_speed_bps);
+            if row_data.download_speed_bps > 0 {
+                ui.colored_label(Color32::from_rgb(80, 200, 120), text);
+            } else {
+                ui.label(RichText::new(text).weak());
+            }
+        });
+        row.col(|ui| {
+            if row_data.protocol != TaskProtocol::Bt {
+                ui.label(RichText::new("-").weak());
+            } else {
+                let text = format_speed(row_data.upload_speed_bps);
+                if row_data.upload_speed_bps > 0 {
+                    ui.colored_label(Color32::from_rgb(95, 175, 255), text);
+                } else {
+                    ui.label(RichText::new(text).weak());
+                }
+            }
+        });
+        row.col(|ui| {
+            ui.label(&row_data.conn_summary);
+        });
+        row.col(|ui| {
+            if row_data.finished {
+                ui.label(RichText::new("已完成").weak());
+            } else {
+                ui.label(format_eta(row_data.eta_secs));
+            }
+        });
+        row.col(|ui| {
+            if row_data.protocol != TaskProtocol::Bt {
+                ui.label(RichText::new("-").weak());
+            } else {
+                ui.label(format_ratio(
+                    row_data.uploaded_bytes,
+                    row_data.progress_bytes,
+                ));
+            }
+        });
+
+        let resp = row.response();
+        if resp.clicked() {
+            *next_selected = Some(row_data.key);
+        }
+        resp.context_menu(|ui| {
+            if matches!(
+                row_data.status,
+                TaskStatusKind::Paused | TaskStatusKind::Error
+            ) {
+                let label = if row_data.protocol != TaskProtocol::Bt {
+                    "继续下载 (断点续传)"
+                } else {
+                    "继续任务"
+                };
+                if ui.button(label).clicked() {
+                    *ctx_action = Some(RowContextAction::Resume(row_data.key));
+                    ui.close();
+                }
+            } else if row_data.status != TaskStatusKind::Completed
+                && ui.button("暂停任务").clicked()
+            {
+                *ctx_action = Some(RowContextAction::Pause(row_data.key));
+                ui.close();
+            }
+
+            if ui.button("打开保存目录").clicked() {
+                *ctx_action = Some(RowContextAction::OpenFolder(
+                    row_data.output_folder.clone(),
+                ));
+                ui.close();
+            }
+
+            match row_data.protocol {
+                TaskProtocol::Bt => {
+                    if ui.button("复制磁力链接").clicked() {
+                        *ctx_action = Some(RowContextAction::CopyMagnet(
+                            row_data.source_id.clone(),
+                            row_data.name.clone(),
+                        ));
+                        ui.close();
+                    }
+                    if ui.button("复制 InfoHash").clicked() {
+                        *ctx_action = Some(RowContextAction::CopyText(
+                            row_data.source_id.clone(),
+                        ));
+                        ui.close();
+                    }
+                }
+                TaskProtocol::Http | TaskProtocol::Video => {
+                    if ui.button("复制源链接").clicked() {
+                        *ctx_action = Some(RowContextAction::CopyText(
+                            row_data.source_id.clone(),
+                        ));
+                        ui.close();
+                    }
+                }
+            }
+
+            ui.separator();
+
+            if ui.button("删除任务...").clicked() {
+                *ctx_action = Some(RowContextAction::AskDelete(
+                    row_data.key,
+                    row_data.name.clone(),
+                ));
+                ui.close();
+            }
+        });
+    });
+}
+
 enum RowContextAction {
     Resume(TaskKey),
     Pause(TaskKey),
@@ -2161,6 +2615,11 @@ enum RowContextAction {
 }
 
 impl eframe::App for RbitApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let snap = self.engine.snapshot();
+        self.handle_window_and_tray(ctx, &snap);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_dropped_files(&ctx);
@@ -2215,6 +2674,8 @@ impl eframe::App for RbitApp {
     }
 
     fn on_exit(&mut self) {
+        // 先释放系统托盘，避免 Windows 通知区域残留幽灵图标
+        self.tray = None;
         self.engine.shutdown();
     }
 }

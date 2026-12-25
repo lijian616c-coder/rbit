@@ -302,6 +302,10 @@ impl EngineHandle {
         let _ = self.tx.send(cmd);
     }
 
+    pub fn sender(&self) -> UnboundedSender<EngineCommand> {
+        self.tx.clone()
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         self.snapshot
             .read()

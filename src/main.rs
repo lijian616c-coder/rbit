@@ -7,6 +7,7 @@ mod format;
 mod html_media;
 mod http_dl;
 mod trackers;
+mod tray;
 mod ui;
 mod video_dl;
 mod wechat_channels;
@@ -29,8 +30,8 @@ fn init_logging() {
         .try_init();
 }
 
-/// 生成 32x32 现代蓝青渐变圆角下载图标，让窗口标题栏与任务栏清晰有辨识度
-fn build_app_icon() -> egui::IconData {
+/// 生成 32x32 现代蓝青渐变圆角下载图标 RGBA 像素（同时复用于窗口标题栏与右下角系统托盘）
+pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     let size: u32 = 32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
@@ -72,10 +73,15 @@ fn build_app_icon() -> egui::IconData {
             rgba[idx + 3] = alpha;
         }
     }
+    (rgba, size, size)
+}
+
+fn build_app_icon() -> egui::IconData {
+    let (rgba, width, height) = build_app_icon_rgba();
     egui::IconData {
         rgba,
-        width: size,
-        height: size,
+        width,
+        height,
     }
 }
 

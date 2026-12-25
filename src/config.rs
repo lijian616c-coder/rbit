@@ -60,6 +60,10 @@ pub struct AppConfig {
     pub custom_trackers: Vec<String>,
     /// 深色主题
     pub dark_mode: bool,
+    /// 最小化窗口时自动缩小到右下角系统托盘
+    pub minimize_to_tray: bool,
+    /// 点击窗口关闭按钮 (X) 时弹出退出确认提示
+    pub confirm_on_exit: bool,
 }
 
 impl Default for AppConfig {
@@ -94,6 +98,8 @@ impl Default for AppConfig {
             tracker_list_urls: default_tracker_list_urls(),
             custom_trackers: Vec::new(),
             dark_mode: true,
+            minimize_to_tray: true,
+            confirm_on_exit: true,
         }
     }
 }
@@ -200,5 +206,20 @@ impl AppConfig {
         std::fs::write(&path, json)
             .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_old_config_json_defaults_tray_and_exit_confirm_enabled() {
+        let legacy_json = r#"{"dark_mode": false, "http_threads": 12}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!cfg.dark_mode);
+        assert_eq!(cfg.http_threads, 12);
+        assert!(cfg.minimize_to_tray);
+        assert!(cfg.confirm_on_exit);
     }
 }
