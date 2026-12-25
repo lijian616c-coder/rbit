@@ -770,20 +770,47 @@ impl HttpManager {
     }
 
     pub fn delete(&self, id: u64, delete_files: bool) {
-        self.pause(id);
-        let removed = {
+        self.delete_many(&[id], delete_files);
+    }
+
+    pub fn delete_many(&self, ids: &[u64], delete_files: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed_records = Vec::with_capacity(ids.len());
+        {
             let mut g = self.inner.write().unwrap();
-            g.speeds.remove(&id);
-            g.tasks.remove(&id)
-        };
-        if let Some(rec) = removed {
-            // 未完成时的临时文件若选择删除本地文件则清理；或删除已完成文件
-            if delete_files {
-                let _ = std::fs::remove_file(&rec.part_path);
-                let _ = std::fs::remove_file(&rec.final_path);
+            for &id in ids {
+                if let Some(rh) = g.running.remove(&id) {
+                    let _ = rh.cancel_tx.send(true);
+                }
+                g.speeds.remove(&id);
+                if let Some(rec) = g.tasks.remove(&id) {
+                    removed_records.push(rec);
+                }
             }
         }
         self.save_state();
+
+        if delete_files && !removed_records.is_empty() {
+            let mut retry_paths = Vec::new();
+            for rec in removed_records {
+                for path in [rec.part_path, rec.final_path] {
+                    if path.exists() && std::fs::remove_file(&path).is_err() {
+                        retry_paths.push(path);
+                    }
+                }
+            }
+            if !retry_paths.is_empty() {
+                // Windows 上刚取消的下载线程可能短暂占用 .rbitpart 句柄，延迟重试确保彻底清理
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    for p in retry_paths {
+                        let _ = std::fs::remove_file(p);
+                    }
+                });
+            }
+        }
     }
 
     pub fn shutdown(&self) {

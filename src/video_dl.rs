@@ -506,20 +506,48 @@ impl VideoManager {
     }
 
     pub fn delete(&self, id: u64, delete_files: bool) {
-        self.pause(id);
-        let removed = {
-            let mut g = self.inner.write().unwrap();
-            g.logs.remove(&id);
-            g.ephemeral_cookies.remove(&id);
-            g.tasks.remove(&id)
-        };
-        if delete_files
-            && let Some(rec) = removed
-            && let Some(fp) = rec.final_path
+        self.delete_many(&[id], delete_files);
+    }
+
+    pub fn delete_many(&self, ids: &[u64], delete_files: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed_records = Vec::with_capacity(ids.len());
         {
-            let _ = std::fs::remove_file(fp);
+            let mut g = self.inner.write().unwrap();
+            for &id in ids {
+                if let Some(run) = g.running.remove(&id) {
+                    let _ = run.cancel_tx.send(true);
+                }
+                g.logs.remove(&id);
+                g.ephemeral_cookies.remove(&id);
+                if let Some(rec) = g.tasks.remove(&id) {
+                    removed_records.push(rec);
+                }
+            }
         }
         self.save_state();
+
+        if delete_files && !removed_records.is_empty() {
+            let mut retry_paths = Vec::new();
+            for rec in removed_records {
+                if let Some(fp) = rec.final_path
+                    && fp.exists()
+                    && std::fs::remove_file(&fp).is_err()
+                {
+                    retry_paths.push(fp);
+                }
+            }
+            if !retry_paths.is_empty() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    for p in retry_paths {
+                        let _ = std::fs::remove_file(p);
+                    }
+                });
+            }
+        }
     }
 
     pub fn shutdown(&self) {

@@ -402,8 +402,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 // 2. 网页感应：自动接管浏览器下载（仅在 rbit 本地运行中且命中规则时接管）
+const interceptedDownloadIds = new Set();
+
 chrome.downloads.onCreated.addListener(async (item) => {
   try {
+    // 关键防护：Chromium/Edge 启动或重载扩展加载下载历史库时，会为所有历史记录重放 onCreated！
+    // 仅拦截「状态为 in_progress、尚未结束、且开始时间在最近 30 秒内」的真正新下载。
+    if (!item || item.state !== "in_progress" || item.endTime) return;
+    if (item.startTime) {
+      const startedMs = Date.parse(item.startTime);
+      if (Number.isFinite(startedMs) && Math.abs(Date.now() - startedMs) > 30_000) {
+        return;
+      }
+    }
+    if (interceptedDownloadIds.has(item.id)) return;
+
     const settings = await getSettings();
     if (!settings.autoIntercept) return;
 
@@ -428,18 +441,29 @@ chrome.downloads.onCreated.addListener(async (item) => {
       return;
     }
 
+    // 二次校验：确认该下载项此刻仍处于真实进行中，杜绝历史记录或瞬时完成的条目被误接管
+    const matched = await chrome.downloads.search({ id: item.id }).catch(() => []);
+    const fresh = matched && matched[0];
+    if (!fresh || fresh.state !== "in_progress" || fresh.endTime) {
+      return;
+    }
+
+    interceptedDownloadIds.add(item.id);
+    if (interceptedDownloadIds.size > 500) {
+      interceptedDownloadIds.clear();
+    }
+
     // 取消浏览器内置慢速下载并转交 rbit 多线程下载
     await chrome.downloads.cancel(item.id);
     chrome.downloads.erase({ id: item.id }, () => {});
 
-    const cleanName = item.filename
-      ? item.filename.split(/[\\/]/).pop()
-      : null;
+    const rawName = fresh.filename || item.filename;
+    const cleanName = rawName ? rawName.split(/[\\/]/).pop() : null;
 
     await sendSingleToRbit({
-      url,
+      url: fresh.finalUrl || fresh.url || url,
       filename: cleanName,
-      referer: item.referrer || null
+      referer: fresh.referrer || item.referrer || null
     });
   } catch (e) {
     console.warn("自动接管下载异常:", e);

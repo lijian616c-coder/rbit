@@ -238,6 +238,10 @@ pub enum EngineCommand {
         key: TaskKey,
         delete_files: bool,
     },
+    DeleteBatch {
+        keys: Vec<TaskKey>,
+        delete_files: bool,
+    },
     UpdateOnlyFiles {
         id: usize,
         file_indices: HashSet<usize>,
@@ -1407,6 +1411,45 @@ async fn run_engine_loop(
                                 push_toast(&snapshot, &repaint_ctx, false, msg);
                             }
                         }
+                        force_refresh = true;
+                    }
+                    EngineCommand::DeleteBatch { keys, delete_files } => {
+                        let total = keys.len();
+                        let mut bt_ids = Vec::new();
+                        let mut http_ids = Vec::new();
+                        let mut video_ids = Vec::new();
+                        for key in &keys {
+                            match *key {
+                                TaskKey::Bt(id) => bt_ids.push(id),
+                                TaskKey::Http(id) => http_ids.push(id),
+                                TaskKey::Video(id) => video_ids.push(id),
+                            }
+                            if selected_key == Some(*key) {
+                                selected_key = None;
+                            }
+                        }
+
+                        let mut failed_bt = 0usize;
+                        for id in bt_ids {
+                            let res = if delete_files {
+                                api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await
+                            } else {
+                                api.api_torrent_action_forget(TorrentIdOrHash::Id(id)).await
+                            };
+                            if res.is_err() {
+                                failed_bt += 1;
+                            }
+                        }
+                        http_mgr.delete_many(&http_ids, delete_files);
+                        video_mgr.delete_many(&video_ids, delete_files);
+
+                        let removed = total.saturating_sub(failed_bt);
+                        let msg = if delete_files {
+                            format!("已批量删除 {removed} 个任务并清理本地文件")
+                        } else {
+                            format!("已从列表批量移除 {removed} 个任务（保留本地文件）")
+                        };
+                        push_toast(&snapshot, &repaint_ctx, failed_bt > 0, msg);
                         force_refresh = true;
                     }
                     EngineCommand::UpdateOnlyFiles { id, file_indices } => {

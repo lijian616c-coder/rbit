@@ -80,6 +80,12 @@ struct DeleteConfirmDialog {
     delete_files: bool,
 }
 
+struct DeleteBatchConfirmDialog {
+    group_title: String,
+    keys: Vec<TaskKey>,
+    delete_files: bool,
+}
+
 struct SettingsDialog {
     open: bool,
     draft: AppConfig,
@@ -101,6 +107,7 @@ pub struct RbitApp {
     file_selection_draft: Option<(usize, HashSet<usize>, bool)>,
     add_dialog: AddLinkDialog,
     delete_dialog: Option<DeleteConfirmDialog>,
+    delete_batch_dialog: Option<DeleteBatchConfirmDialog>,
     settings_dialog: SettingsDialog,
     wechat_dialog_open: bool,
     tray: Option<TrayController>,
@@ -147,6 +154,7 @@ impl RbitApp {
             file_selection_draft: None,
             add_dialog: AddLinkDialog::new(default_threads, default_resolve_html, default_quality),
             delete_dialog: None,
+            delete_batch_dialog: None,
             settings_dialog,
             wechat_dialog_open: false,
             tray,
@@ -320,6 +328,7 @@ impl RbitApp {
             || self.wechat_dialog_open
             || self.exit_confirm_open
             || self.delete_dialog.is_some()
+            || self.delete_batch_dialog.is_some()
             || ctx.egui_wants_keyboard_input()
         {
             return;
@@ -723,6 +732,9 @@ impl RbitApp {
         let use_groups = self.use_grouped_view();
         let mut toggle_active_group = false;
         let mut toggle_completed_group = false;
+        let mut group_batch_delete: Option<(String, Vec<TaskKey>)> = None;
+        let mut group_batch_resume: Vec<TaskKey> = Vec::new();
+        let mut group_batch_pause: Vec<TaskKey> = Vec::new();
 
         let active_rows: Vec<&TaskRowView> = if use_groups {
             rows.iter().copied().filter(|t| !t.finished).collect()
@@ -842,13 +854,53 @@ impl RbitApp {
                                 ui.label(RichText::new("-").weak());
                             });
                         }
-                        if row
+                        let resp = row
                             .response()
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
                             toggle_active_group = true;
                         }
+                        resp.context_menu(|ui| {
+                            let toggle_label = if active_expanded {
+                                "折叠「正在下载」"
+                            } else {
+                                "展开「正在下载」"
+                            };
+                            if ui.button(toggle_label).clicked() {
+                                toggle_active_group = true;
+                                ui.close();
+                            }
+                            if !active_rows.is_empty() {
+                                ui.separator();
+                                if ui.button("全部继续（本组）").clicked() {
+                                    group_batch_resume =
+                                        active_rows.iter().map(|r| r.key).collect();
+                                    ui.close();
+                                }
+                                if ui.button("全部暂停（本组）").clicked() {
+                                    group_batch_pause =
+                                        active_rows.iter().map(|r| r.key).collect();
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(format!(
+                                            "删除所有（正在下载 · {} 项）...",
+                                            active_rows.len()
+                                        ))
+                                        .color(Color32::LIGHT_RED),
+                                    )
+                                    .clicked()
+                                {
+                                    group_batch_delete = Some((
+                                        "正在下载".to_string(),
+                                        active_rows.iter().map(|r| r.key).collect(),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
 
                     if active_expanded {
@@ -913,13 +965,42 @@ impl RbitApp {
                                 ui.label(RichText::new("-").weak());
                             });
                         }
-                        if row
+                        let resp = row
                             .response()
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
                             toggle_completed_group = true;
                         }
+                        resp.context_menu(|ui| {
+                            let toggle_label = if completed_expanded {
+                                "折叠「已完成」"
+                            } else {
+                                "展开「已完成」"
+                            };
+                            if ui.button(toggle_label).clicked() {
+                                toggle_completed_group = true;
+                                ui.close();
+                            }
+                            if !completed_rows.is_empty() {
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(format!(
+                                            "删除所有（已完成 · {} 项）...",
+                                            completed_rows.len()
+                                        ))
+                                        .color(Color32::LIGHT_RED),
+                                    )
+                                    .clicked()
+                                {
+                                    group_batch_delete = Some((
+                                        "已完成".to_string(),
+                                        completed_rows.iter().map(|r| r.key).collect(),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
 
                     if completed_expanded {
@@ -952,6 +1033,19 @@ impl RbitApp {
         }
         if toggle_completed_group {
             self.completed_group_expanded = !self.completed_group_expanded;
+        }
+        for key in group_batch_resume {
+            self.engine.send(EngineCommand::Resume(key));
+        }
+        for key in group_batch_pause {
+            self.engine.send(EngineCommand::Pause(key));
+        }
+        if let Some((group_title, keys)) = group_batch_delete {
+            self.delete_batch_dialog = Some(DeleteBatchConfirmDialog {
+                group_title,
+                keys,
+                delete_files: false,
+            });
         }
 
         if next_selected != self.selected_task {
@@ -1899,6 +1993,63 @@ impl RbitApp {
                 });
             } else if keep_open {
                 self.delete_dialog = Some(dlg);
+            }
+        }
+
+        // 2b. 分组批量删除确认对话框（右键「正在下载」/「已完成」-> 删除所有）
+        if let Some(mut dlg) = self.delete_batch_dialog.take() {
+            let mut keep_open = true;
+            let mut confirmed = false;
+
+            egui::Window::new("确认批量移除任务")
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "确定要删除「{}」中的全部 {} 个任务吗？",
+                            dlg.group_title,
+                            dlg.keys.len()
+                        ))
+                        .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut dlg.delete_files,
+                        RichText::new("同时永久删除硬盘上的已下载 / 未完成临时文件")
+                            .color(Color32::LIGHT_RED),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(
+                                RichText::new("确认删除全部 (Enter)")
+                                    .strong()
+                                    .color(Color32::from_rgb(255, 115, 115)),
+                            )
+                            .clicked()
+                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            confirmed = true;
+                            keep_open = false;
+                        }
+                        if ui.button("取消 (Esc)").clicked()
+                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            keep_open = false;
+                        }
+                    });
+                });
+
+            if confirmed {
+                self.engine.send(EngineCommand::DeleteBatch {
+                    keys: dlg.keys,
+                    delete_files: dlg.delete_files,
+                });
+            } else if keep_open {
+                self.delete_batch_dialog = Some(dlg);
             }
         }
 
