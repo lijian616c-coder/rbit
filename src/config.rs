@@ -3,14 +3,26 @@ use std::path::PathBuf;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-/// 默认公共 Tracker 订阅源（优先国内可直连的 CDN / 镜像，兜底 GitHub 原始源）
+/// 默认公共 Tracker 订阅源（多源并发聚合去重：国内 CDN + ngosang 全量/直连 IP + newTrackon + 动漫/中文高存活，约 430+ 条）
 pub fn default_tracker_list_urls() -> Vec<String> {
     vec![
-        "https://cf.trackerslist.com/best.txt".to_string(),
-        "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt".to_string(),
-        "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
-            .to_string(),
+        "https://cf.trackerslist.com/all.txt".to_string(),
+        "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_all.txt".to_string(),
+        "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_all_ip.txt".to_string(),
+        "https://newtrackon.com/api/all".to_string(),
+        "https://cdn.jsdelivr.net/gh/DeSireFire/animeTrackerList@master/AT_best.txt".to_string(),
+        "https://cdn.jsdelivr.net/gh/DeSireFire/animeTrackerList@master/AT_all_ip.txt".to_string(),
     ]
+}
+
+/// 极限全量公共 Tracker 订阅源（追加动漫全量与大型聚合源，约 1300+ 条，适合冷门老种）
+pub fn extreme_tracker_list_urls() -> Vec<String> {
+    let mut urls = default_tracker_list_urls();
+    urls.push(
+        "https://cdn.jsdelivr.net/gh/DeSireFire/animeTrackerList@master/AT_all.txt".to_string(),
+    );
+    urls.push("https://raw.githubusercontent.com/Tunglies/TrackersList/main/all.txt".to_string());
+    urls
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

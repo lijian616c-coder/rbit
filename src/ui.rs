@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::config::{AppConfig, default_tracker_list_urls};
+use crate::config::{AppConfig, default_tracker_list_urls, extreme_tracker_list_urls};
 use crate::engine::{
     AddLinkMode, EngineCommand, EngineHandle, EngineSnapshot, SelectedDetailView, TaskKey,
     TaskProtocol, TaskRowView, TaskStatusKind, TorrentDetailView,
@@ -2109,18 +2109,30 @@ impl RbitApp {
                                 );
                             });
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("订阅源 URL（每行一个，按顺序尝试）：");
-                                if ui.small_button("恢复默认源").clicked() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("订阅源 URL（并发拉取并合并去重）：");
+                                if ui
+                                    .small_button("推荐高存活 (~430条)")
+                                    .on_hover_text("XIU2 全量 + ngosang 全量/直连IP + newTrackon + 动漫中文高存活")
+                                    .clicked()
+                                {
                                     self.settings_dialog.tracker_urls_text =
                                         default_tracker_list_urls().join("\n");
+                                }
+                                if ui
+                                    .small_button("极限全量 (~1300条)")
+                                    .on_hover_text("追加大型聚合与动漫全量源，适合抢救冷门老种")
+                                    .clicked()
+                                {
+                                    self.settings_dialog.tracker_urls_text =
+                                        extreme_tracker_list_urls().join("\n");
                                 }
                             });
                             ui.add(
                                 egui::TextEdit::multiline(
                                     &mut self.settings_dialog.tracker_urls_text,
                                 )
-                                .desired_rows(3)
+                                .desired_rows(5)
                                 .desired_width(f32::INFINITY),
                             );
 

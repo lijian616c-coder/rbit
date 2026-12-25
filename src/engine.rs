@@ -1443,6 +1443,8 @@ async fn run_engine_loop(
                         force_refresh = true;
                     }
                     EngineCommand::UpdateConfig(new_cfg) => {
+                        let trackers_changed =
+                            new_cfg.tracker_list_urls != config.tracker_list_urls;
                         let need_restart_hint = new_cfg.listen_port != config.listen_port
                             || new_cfg.bridge_enabled != config.bridge_enabled
                             || new_cfg.bridge_port != config.bridge_port
@@ -1482,6 +1484,9 @@ async fn run_engine_loop(
                             );
                         } else {
                             push_toast(&snapshot, &repaint_ctx, false, "配置已保存并生效");
+                        }
+                        if trackers_changed {
+                            let _ = self_tx.send(EngineCommand::RefreshTrackers);
                         }
                         force_refresh = true;
                     }

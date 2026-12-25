@@ -99,52 +99,100 @@ pub fn to_url_set(trackers: &[String]) -> HashSet<Url> {
         .collect()
 }
 
-/// 异步从远程订阅源拉取公共 Tracker 列表（按顺序尝试，命中首个有效源即返回，失败降级本地缓存）
+/// 异步并发拉取所有远程订阅源并合并去重（按订阅顺序保留优先级，部分失败不影响其他源，全部失败降级本地缓存）
 pub async fn fetch_public_trackers(
     client: &reqwest::Client,
     urls: &[String],
     cache_path: &Path,
 ) -> TrackerSyncResult {
+    let clean_urls: Vec<String> = urls
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+
+    if clean_urls.is_empty() {
+        let fallback = load_cached_or_fallback(cache_path);
+        return TrackerSyncResult {
+            trackers: fallback,
+            source: "本地缓存 / 内置兜底".to_string(),
+            from_remote: false,
+        };
+    }
+
+    let total_sources = clean_urls.len();
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, url) in clean_urls.into_iter().enumerate() {
+        let c = client.clone();
+        join_set.spawn(async move {
+            tracing::info!("尝试拉取公共 Tracker 列表: {url}");
+            let req = c
+                .get(&url)
+                .timeout(Duration::from_secs(12))
+                .header(reqwest::header::USER_AGENT, "rbit/0.1.0");
+
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(body) => {
+                        let parsed = parse_tracker_lines(&body);
+                        if !parsed.is_empty() {
+                            tracing::info!("成功从 {url} 拉取 {} 条公共 Tracker", parsed.len());
+                            (idx, url, Ok(parsed))
+                        } else {
+                            (idx, url, Err("返回内容中无有效 Tracker".to_string()))
+                        }
+                    }
+                    Err(e) => (idx, url, Err(format!("读取响应失败 ({e})"))),
+                },
+                Ok(resp) => (idx, url, Err(format!("HTTP {}", resp.status()))),
+                Err(e) => (idx, url, Err(format!("请求失败 ({e})"))),
+            }
+        });
+    }
+
+    let mut per_source: Vec<(usize, String, Result<Vec<String>, String>)> =
+        Vec::with_capacity(total_sources);
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            per_source.push(item);
+        }
+    }
+    // 按用户配置的订阅源顺序稳定合并，保证高优先级源排在前面
+    per_source.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    let mut succeeded = 0usize;
     let mut errors = Vec::new();
 
-    for url in urls {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        tracing::info!("尝试拉取公共 Tracker 列表: {trimmed}");
-        let req = client
-            .get(trimmed)
-            .timeout(Duration::from_secs(10))
-            .header(reqwest::header::USER_AGENT, "rbit/0.1.0");
-
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(body) => {
-                    let parsed = parse_tracker_lines(&body);
-                    if !parsed.is_empty() {
-                        save_tracker_cache(cache_path, &parsed);
-                        tracing::info!(
-                            "成功从 {trimmed} 拉取 {} 条公共 Tracker",
-                            parsed.len()
-                        );
-                        return TrackerSyncResult {
-                            trackers: parsed,
-                            source: trimmed.to_string(),
-                            from_remote: true,
-                        };
+    for (_, url, res) in per_source {
+        match res {
+            Ok(list) => {
+                succeeded += 1;
+                for tr in list {
+                    if seen.insert(tr.clone()) {
+                        merged.push(tr);
                     }
-                    errors.push(format!("{trimmed}: 返回内容中无有效 Tracker"));
                 }
-                Err(e) => errors.push(format!("{trimmed}: 读取响应失败 ({e})")),
-            },
-            Ok(resp) => {
-                errors.push(format!("{trimmed}: HTTP {}", resp.status()));
             }
-            Err(e) => {
-                errors.push(format!("{trimmed}: 请求失败 ({e})"));
+            Err(err) => {
+                errors.push(format!("{url}: {err}"));
             }
         }
+    }
+
+    if !merged.is_empty() {
+        save_tracker_cache(cache_path, &merged);
+        tracing::info!(
+            "公共 Tracker 聚合完成：命中 {succeeded}/{total_sources} 个源，去重后共 {} 条",
+            merged.len()
+        );
+        return TrackerSyncResult {
+            trackers: merged,
+            source: format!("{succeeded}/{total_sources} 个订阅源聚合"),
+            from_remote: true,
+        };
     }
 
     tracing::warn!("远程公共 Tracker 拉取全部失败: {}", errors.join("; "));
@@ -196,5 +244,56 @@ not a url
                 "udp://a.example:80/announce",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_public_trackers_merges_multiple_sources_concurrently() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/s1.txt",
+                get(|| async {
+                    "udp://t1.example:1337/announce\nudp://shared.example:6969/announce\n"
+                }),
+            )
+            .route(
+                "/s2.txt",
+                get(|| async {
+                    "udp://shared.example:6969/announce\nhttps://t2.example/announce\n"
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cache = std::env::temp_dir().join("rbit_test_multi_tracker_cache.txt");
+        let _ = std::fs::remove_file(&cache);
+
+        let urls = vec![
+            format!("http://{addr}/s1.txt"),
+            format!("http://{addr}/missing_404.txt"),
+            format!("http://{addr}/s2.txt"),
+        ];
+
+        let res = fetch_public_trackers(&client, &urls, &cache).await;
+        assert!(res.from_remote);
+        assert_eq!(res.source, "2/3 个订阅源聚合");
+        assert_eq!(
+            res.trackers,
+            vec![
+                "udp://t1.example:1337/announce",
+                "udp://shared.example:6969/announce",
+                "https://t2.example/announce",
+            ]
+        );
+
+        let _ = std::fs::remove_file(&cache);
+        srv.abort();
     }
 }
