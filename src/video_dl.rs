@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use url::Url;
 
 use crate::config::AppConfig;
@@ -224,6 +224,8 @@ pub struct VideoManager {
     inner: Arc<RwLock<VideoManagerInner>>,
     state_file: PathBuf,
     download_limit_kib: Arc<AtomicU64>,
+    /// 限制同时运行的视频任务并发数（默认 3），避免一次批量添加多集 4K 触发站点 CDN 限流/416
+    concurrency_sem: Arc<Semaphore>,
 }
 
 impl VideoManager {
@@ -257,6 +259,7 @@ impl VideoManager {
             })),
             state_file,
             download_limit_kib: Arc::new(AtomicU64::new(u64::from(download_limit_kib))),
+            concurrency_sem: Arc::new(Semaphore::new(3)),
         }
     }
 
@@ -387,6 +390,18 @@ impl VideoManager {
 
         let id = {
             let mut g = self.inner.write().unwrap();
+            if let Some(existing) = g.tasks.values().find(|t| {
+                t.url == url
+                    && t.quality == quality
+                    && matches!(
+                        t.status,
+                        VideoTaskStatus::Preparing
+                            | VideoTaskStatus::Downloading
+                            | VideoTaskStatus::Merging
+                    )
+            }) {
+                bail!("该视频已在下载队列中（{}），无需重复添加", existing.title);
+            }
             let id = g.next_id;
             g.next_id += 1;
             let rec = VideoTaskRecord {
@@ -561,6 +576,30 @@ impl VideoManager {
         tokio::spawn(async move {
             let _ = std::fs::create_dir_all(&rec.output_folder);
 
+            // 并发排队控制：同时最多 3 个视频任务并发，避免多集 4K 瞬间打爆站点 CDN 风控
+            mgr.append_log(id, "等待并发下载槽位（最多同时 3 个视频任务）...".to_string());
+            let _permit = tokio::select! {
+                p = mgr.concurrency_sem.clone().acquire_owned() => match p {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+                _ = cancel_rx.changed() => {
+                    if let Ok(mut g) = mgr.inner.write() {
+                        g.running.remove(&id);
+                    }
+                    mgr.save_state();
+                    return;
+                }
+            };
+
+            if *cancel_rx.borrow() {
+                if let Ok(mut g) = mgr.inner.write() {
+                    g.running.remove(&id);
+                }
+                mgr.save_state();
+                return;
+            }
+
             // 若浏览器扩展传来了 Netscape Cookie，落成临时文件供 yt-dlp 读取，任务结束后立刻删除
             let tmp_cookie_file = if let Some(ck_content) = cookies_txt {
                 let p = AppConfig::data_dir().join(format!("tmp_cookies_{id}.txt"));
@@ -574,230 +613,202 @@ impl VideoManager {
                 None
             };
 
-            let mut cmd = Command::new(&yt_dlp);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            // 最多跑两轮：首轮启用 --continue 断点续传；若遇 HTTP Error 416 Range 错位则自动用 --no-continue 重试一次
+            let mut use_continue = true;
+            let mut final_exit: Option<std::io::Result<std::process::ExitStatus>> = None;
+            let mut final_err_msg = String::new();
 
-            cmd.env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            for attempt in 0..2 {
+                let mut cmd = Command::new(&yt_dlp);
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(CREATE_NO_WINDOW);
 
-            cmd.arg("--newline")
-                .arg("--continue")
-                .arg("--no-playlist")
-                .arg("--windows-filenames")
-                .arg("--encoding")
-                .arg("utf-8")
-                .arg("--concurrent-fragments")
-                .arg("4")
-                .arg("--no-colors")
-                .arg("--print")
-                .arg("before_dl:RBIT_TITLE:%(title)s")
-                .arg("--print")
-                .arg("after_move:RBIT_FINAL:%(filepath)s")
-                .arg("--progress-template")
-                .arg("download:RBIT_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
-                .arg("-P")
-                .arg(&rec.output_folder)
-                .arg("-o")
-                .arg("%(title).120s [%(id)s].%(ext)s");
+                cmd.env("PYTHONUTF8", "1")
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUNBUFFERED", "1")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-            if let Some(ff_dir) = &ffmpeg_dir {
-                cmd.arg("--ffmpeg-location").arg(ff_dir);
-            }
+                cmd.arg("--no-quiet")
+                    .arg("--progress")
+                    .arg("--progress-delta")
+                    .arg("0.3")
+                    .arg("--newline")
+                    .arg(if use_continue {
+                        "--continue"
+                    } else {
+                        "--no-continue"
+                    })
+                    .arg("--no-playlist")
+                    .arg("--retries")
+                    .arg("10")
+                    .arg("--fragment-retries")
+                    .arg("10")
+                    .arg("--windows-filenames")
+                    .arg("--encoding")
+                    .arg("utf-8")
+                    .arg("--concurrent-fragments")
+                    .arg("4")
+                    .arg("--no-colors")
+                    .arg("--print")
+                    .arg("before_dl:RBIT_TITLE:%(title)s")
+                    .arg("--print")
+                    .arg("after_move:RBIT_FINAL:%(filepath)s")
+                    .arg("--progress-template")
+                    .arg("download:RBIT_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
+                    .arg("-P")
+                    .arg(&rec.output_folder)
+                    .arg("-o")
+                    .arg("%(title).120s [%(id)s].%(ext)s");
 
-            if limit_kib > 0 {
-                cmd.arg("--limit-rate").arg(format!("{limit_kib}K"));
-            }
-
-            if let Some(ref rf) = rec.referer
-                && !rf.trim().is_empty()
-            {
-                cmd.arg("--referer").arg(rf.trim());
-            }
-
-            if let Some(ref ck_path) = tmp_cookie_file {
-                cmd.arg("--cookies").arg(ck_path);
-            } else if let Some(ref browser) = rec.cookies_browser {
-                cmd.arg("--cookies-from-browser").arg(browser);
-            }
-
-            // 画质预设
-            match rec.quality.as_str() {
-                "1080p" => {
-                    cmd.arg("-f")
-                        .arg("bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b")
-                        .arg("--merge-output-format")
-                        .arg("mp4");
+                if let Some(ff_dir) = &ffmpeg_dir {
+                    cmd.arg("--ffmpeg-location").arg(ff_dir);
                 }
-                "720p" => {
-                    cmd.arg("-f")
-                        .arg("bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b")
-                        .arg("--merge-output-format")
-                        .arg("mp4");
-                }
-                "audio_mp3" => {
-                    cmd.arg("-x")
-                        .arg("--audio-format")
-                        .arg("mp3")
-                        .arg("--audio-quality")
-                        .arg("0");
-                }
-                _ => {
-                    cmd.arg("-f")
-                        .arg("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b")
-                        .arg("--merge-output-format")
-                        .arg("mp4");
-                }
-            }
 
-            cmd.arg(&rec.url);
+                if limit_kib > 0 {
+                    cmd.arg("--limit-rate").arg(format!("{limit_kib}K"));
+                }
 
-            mgr.append_log(id, format!("启动 yt-dlp 解析并下载: {}", rec.url));
+                if let Some(ref rf) = rec.referer
+                    && !rf.trim().is_empty()
+                {
+                    cmd.arg("--referer").arg(rf.trim());
+                }
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(p) = tmp_cookie_file {
-                        let _ = std::fs::remove_file(p);
+                if let Some(ref ck_path) = tmp_cookie_file {
+                    cmd.arg("--cookies").arg(ck_path);
+                } else if let Some(ref browser) = rec.cookies_browser {
+                    cmd.arg("--cookies-from-browser").arg(browser);
+                }
+
+                match rec.quality.as_str() {
+                    "1080p" => {
+                        cmd.arg("-f")
+                            .arg("bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b")
+                            .arg("--merge-output-format")
+                            .arg("mp4");
                     }
-                    let mut g = mgr.inner.write().unwrap();
-                    g.running.remove(&id);
-                    if let Some(t) = g.tasks.get_mut(&id) {
-                        t.status = VideoTaskStatus::Error;
-                        t.error = Some(format!("启动 yt-dlp 失败: {e}"));
+                    "720p" => {
+                        cmd.arg("-f")
+                            .arg("bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b")
+                            .arg("--merge-output-format")
+                            .arg("mp4");
                     }
-                    mgr.save_state();
-                    return;
+                    "audio_mp3" => {
+                        cmd.arg("-x")
+                            .arg("--audio-format")
+                            .arg("mp3")
+                            .arg("--audio-quality")
+                            .arg("0");
+                    }
+                    _ => {
+                        cmd.arg("-f")
+                            .arg("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b")
+                            .arg("--merge-output-format")
+                            .arg("mp4");
+                    }
                 }
-            };
 
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
+                cmd.arg(&rec.url);
 
-            let last_stderr = Arc::new(RwLock::new(String::new()));
+                mgr.append_log(
+                    id,
+                    if attempt == 0 {
+                        format!("启动 yt-dlp 解析并下载: {}", rec.url)
+                    } else {
+                        "检测到 HTTP 416 Range 错位，自动使用 --no-continue 重新下载...".to_string()
+                    },
+                );
 
-            let stderr_task = stderr.map(|se| {
-                let mgr_e = mgr.clone();
-                let last_e = last_stderr.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(se).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim().to_string();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if trimmed.contains("ERROR:")
-                            && let Ok(mut le) = last_e.write()
-                        {
-                            *le = trimmed.clone();
-                        }
-                        mgr_e.append_log(id, trimmed);
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        final_exit = Some(Err(e));
+                        break;
                     }
-                })
-            });
+                };
 
-            let stdout_task = stdout.map(|so| {
-                let mgr_o = mgr.clone();
-                let spd_ref = speed_bps.clone();
-                let eta_ref = eta_secs.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(so).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let last_err = Arc::new(RwLock::new(String::new()));
+                let fallback_speed = Arc::new(std::sync::Mutex::new((
+                    0u64,
+                    std::time::Instant::now(),
+                )));
+
+                // 同时在 stdout 和 stderr 上解析进度与事件（使用 --print 时 yt-dlp 会把进度打到 stderr）
+                let stderr_task = stderr.map(|se| {
+                    let mgr_e = mgr.clone();
+                    let spd_ref = speed_bps.clone();
+                    let eta_ref = eta_secs.clone();
+                    let last_e = last_err.clone();
+                    let fb_spd = fallback_speed.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(se).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            process_ytdlp_line(
+                                &mgr_e, id, &line, &spd_ref, &eta_ref, &last_e, &fb_spd,
+                            );
                         }
+                    })
+                });
 
-                        if let Some(title) = trimmed.strip_prefix("RBIT_TITLE:") {
-                            let clean_title = title.trim();
-                            if !clean_title.is_empty()
-                                && let Ok(mut g) = mgr_o.inner.write()
-                                && let Some(t) = g.tasks.get_mut(&id)
-                            {
-                                t.title = clean_title.to_string();
-                                t.status = VideoTaskStatus::Downloading;
-                            }
-                            continue;
+                let stdout_task = stdout.map(|so| {
+                    let mgr_o = mgr.clone();
+                    let spd_ref = speed_bps.clone();
+                    let eta_ref = eta_secs.clone();
+                    let last_e = last_err.clone();
+                    let fb_spd = fallback_speed.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(so).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            process_ytdlp_line(
+                                &mgr_o, id, &line, &spd_ref, &eta_ref, &last_e, &fb_spd,
+                            );
                         }
+                    })
+                });
 
-                        if let Some(final_path) = trimmed.strip_prefix("RBIT_FINAL:") {
-                            let fp = final_path.trim();
-                            if !fp.is_empty()
-                                && let Ok(mut g) = mgr_o.inner.write()
-                                && let Some(t) = g.tasks.get_mut(&id)
-                            {
-                                t.final_path = Some(PathBuf::from(fp));
-                            }
-                            continue;
-                        }
-
-                        if let Some(rest) = trimmed.strip_prefix("RBIT_PROG|") {
-                            let parts: Vec<&str> = rest.split('|').collect();
-                            if parts.len() >= 5 {
-                                let dl = parse_opt_u64(parts[0]).unwrap_or(0);
-                                let total = parse_opt_u64(parts[1])
-                                    .or_else(|| parse_opt_u64(parts[2]))
-                                    .unwrap_or(0);
-                                let spd = parse_opt_u64(parts[3]).unwrap_or(0);
-                                let eta = parse_opt_u64(parts[4]).unwrap_or(u64::MAX);
-
-                                spd_ref.store(spd, Ordering::Relaxed);
-                                eta_ref.store(eta, Ordering::Relaxed);
-
-                                if let Ok(mut g) = mgr_o.inner.write() {
-                                    let mut delta = 0u64;
-                                    if let Some(t) = g.tasks.get_mut(&id) {
-                                        if dl > t.progress_bytes {
-                                            delta = dl - t.progress_bytes;
-                                        }
-                                        t.progress_bytes = dl;
-                                        if total > 0 {
-                                            t.total_bytes = total;
-                                        }
-                                        t.status = VideoTaskStatus::Downloading;
-                                    }
-                                    if delta > 0 {
-                                        g.session_fetched_bytes =
-                                            g.session_fetched_bytes.saturating_add(delta);
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        if trimmed.contains("[Merger]")
-                            || trimmed.contains("Merging formats")
-                            || trimmed.contains("[ExtractAudio]")
-                        {
-                            spd_ref.store(0, Ordering::Relaxed);
-                            if let Ok(mut g) = mgr_o.inner.write()
-                                && let Some(t) = g.tasks.get_mut(&id)
-                            {
-                                t.status = VideoTaskStatus::Merging;
-                            }
-                        }
-                        mgr_o.append_log(id, trimmed.to_string());
+                let exit_status = tokio::select! {
+                    res = child.wait() => Some(res),
+                    _ = cancel_rx.changed() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        None
                     }
-                })
-            });
+                };
 
-            let exit_status = tokio::select! {
-                res = child.wait() => Some(res),
-                _ = cancel_rx.changed() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    None
+                if let Some(t) = stdout_task {
+                    let _ = t.await;
                 }
-            };
+                if let Some(t) = stderr_task {
+                    let _ = t.await;
+                }
 
-            if let Some(t) = stdout_task {
-                let _ = t.await;
+                if *cancel_rx.borrow() {
+                    final_exit = None;
+                    break;
+                }
+
+                let err_snapshot = last_err.read().map(|s| s.clone()).unwrap_or_default();
+                let is_416 = err_snapshot.contains("HTTP Error 416")
+                    || err_snapshot.contains("Range Not Satisfiable");
+
+                if attempt == 0
+                    && is_416
+                    && !matches!(exit_status, Some(Ok(ref st)) if st.success())
+                {
+                    use_continue = false;
+                    speed_bps.store(0, Ordering::Relaxed);
+                    eta_secs.store(u64::MAX, Ordering::Relaxed);
+                    continue;
+                }
+
+                final_err_msg = err_snapshot;
+                final_exit = exit_status;
+                break;
             }
-            if let Some(t) = stderr_task {
-                let _ = t.await;
-            }
+
             if let Some(p) = tmp_cookie_file {
                 let _ = std::fs::remove_file(p);
             }
@@ -811,7 +822,7 @@ impl VideoManager {
                 let mut g = mgr.inner.write().unwrap();
                 g.running.remove(&id);
                 if let Some(t) = g.tasks.get_mut(&id) {
-                    match exit_status {
+                    match final_exit {
                         Some(Ok(st)) if st.success() => {
                             if let Some(ref fp) = t.final_path
                                 && let Ok(meta) = std::fs::metadata(fp)
@@ -825,18 +836,17 @@ impl VideoManager {
                             t.error = None;
                         }
                         Some(Ok(st)) => {
-                            let err_detail = last_stderr
-                                .read()
-                                .ok()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.clone())
-                                .unwrap_or_else(|| format!("yt-dlp 退出码: {st}"));
+                            let err_detail = if !final_err_msg.is_empty() {
+                                final_err_msg
+                            } else {
+                                format!("yt-dlp 退出码: {st}")
+                            };
                             t.status = VideoTaskStatus::Error;
                             t.error = Some(err_detail);
                         }
                         Some(Err(e)) => {
                             t.status = VideoTaskStatus::Error;
-                            t.error = Some(format!("等待 yt-dlp 进程失败: {e}"));
+                            t.error = Some(format!("执行 yt-dlp 失败: {e}"));
                         }
                         None => {
                             t.status = VideoTaskStatus::Paused;
@@ -849,6 +859,145 @@ impl VideoManager {
 
         Ok(())
     }
+}
+
+/// 统一处理 yt-dlp 的 stdout/stderr 输出行（同时解析进度模板、标题、最终路径、合并状态与错误）
+fn process_ytdlp_line(
+    mgr: &VideoManager,
+    id: u64,
+    raw_line: &str,
+    spd_ref: &Arc<AtomicU64>,
+    eta_ref: &Arc<AtomicU64>,
+    last_err: &Arc<RwLock<String>>,
+    fallback_speed: &Arc<std::sync::Mutex<(u64, std::time::Instant)>>,
+) {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Some(pos) = trimmed.find("RBIT_TITLE:") {
+        let clean_title = trimmed[pos + "RBIT_TITLE:".len()..].trim();
+        if !clean_title.is_empty()
+            && let Ok(mut g) = mgr.inner.write()
+            && let Some(t) = g.tasks.get_mut(&id)
+        {
+            t.title = clean_title.to_string();
+            t.status = VideoTaskStatus::Downloading;
+        }
+        return;
+    }
+
+    if let Some(pos) = trimmed.find("RBIT_FINAL:") {
+        let fp = trimmed[pos + "RBIT_FINAL:".len()..].trim();
+        if !fp.is_empty()
+            && let Ok(mut g) = mgr.inner.write()
+            && let Some(t) = g.tasks.get_mut(&id)
+        {
+            t.final_path = Some(PathBuf::from(fp));
+        }
+        return;
+    }
+
+    if let Some(pos) = trimmed.find("RBIT_PROG|") {
+        let rest = &trimmed[pos + "RBIT_PROG|".len()..];
+        if let Some((dl, total, spd_opt, eta_opt)) = parse_rbit_progress_payload(rest) {
+            let spd = match spd_opt {
+                Some(s) if s > 0 => {
+                    if let Ok(mut fb) = fallback_speed.lock() {
+                        *fb = (dl, std::time::Instant::now());
+                    }
+                    s
+                }
+                _ => {
+                    // yt-dlp 刚起步返回 NA 时用本地增量平滑估算速率
+                    if let Ok(mut fb) = fallback_speed.lock() {
+                        let now = std::time::Instant::now();
+                        let dt = now.duration_since(fb.1).as_secs_f64();
+                        if dt >= 0.25 && dl > fb.0 {
+                            let est = ((dl - fb.0) as f64 / dt) as u64;
+                            *fb = (dl, now);
+                            est
+                        } else if dl < fb.0 {
+                            *fb = (dl, now);
+                            0
+                        } else {
+                            spd_ref.load(Ordering::Relaxed)
+                        }
+                    } else {
+                        0
+                    }
+                }
+            };
+
+            let eta = eta_opt.unwrap_or_else(|| {
+                if spd > 0 && total > dl {
+                    (total - dl) / spd
+                } else {
+                    u64::MAX
+                }
+            });
+
+            spd_ref.store(spd, Ordering::Relaxed);
+            eta_ref.store(eta, Ordering::Relaxed);
+
+            if let Ok(mut g) = mgr.inner.write() {
+                let mut delta = 0u64;
+                if let Some(t) = g.tasks.get_mut(&id) {
+                    if dl > t.progress_bytes {
+                        delta = dl - t.progress_bytes;
+                    } else if dl < t.progress_bytes && total == 0 {
+                        // 多轨视频（如 B 站视频轨+音频轨）切到下一轨且尚未拿到总大小时清零旧轨总量
+                        t.total_bytes = 0;
+                    }
+                    t.progress_bytes = dl;
+                    if total > 0 {
+                        t.total_bytes = total;
+                    }
+                    t.status = VideoTaskStatus::Downloading;
+                }
+                if delta > 0 {
+                    g.session_fetched_bytes = g.session_fetched_bytes.saturating_add(delta);
+                }
+            }
+        }
+        return;
+    }
+
+    if trimmed.contains("ERROR:")
+        && let Ok(mut le) = last_err.write()
+    {
+        *le = trimmed.to_string();
+    }
+
+    if trimmed.contains("[Merger]")
+        || trimmed.contains("Merging formats")
+        || trimmed.contains("[ExtractAudio]")
+    {
+        spd_ref.store(0, Ordering::Relaxed);
+        eta_ref.store(u64::MAX, Ordering::Relaxed);
+        if let Ok(mut g) = mgr.inner.write()
+            && let Some(t) = g.tasks.get_mut(&id)
+        {
+            t.status = VideoTaskStatus::Merging;
+        }
+    }
+
+    mgr.append_log(id, trimmed.to_string());
+}
+
+fn parse_rbit_progress_payload(rest: &str) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let dl = parse_opt_u64(parts[0]).unwrap_or(0);
+    let total = parse_opt_u64(parts[1])
+        .or_else(|| parse_opt_u64(parts[2]))
+        .unwrap_or(0);
+    let spd = parse_opt_u64(parts[3]);
+    let eta = parse_opt_u64(parts[4]);
+    Some((dl, total, spd, eta))
 }
 
 /// 从 GitHub 官方发布源下载最新版 yt-dlp.exe 到 `tools\yt-dlp.exe`
@@ -938,5 +1087,21 @@ mod tests {
         assert!(is_probable_video_site_url("https://v.douyin.com/iRNBho6u/"));
         assert!(is_probable_video_site_url("https://cdn.example.com/live/stream.m3u8?token=1"));
         assert!(!is_probable_video_site_url("https://releases.ubuntu.com/24.04/ubuntu.iso"));
+    }
+
+    #[test]
+    fn test_parse_rbit_progress_payload() {
+        let parsed = parse_rbit_progress_payload("104857600|558425129|NA|18423104.5|24.6").unwrap();
+        assert_eq!(parsed.0, 104857600);
+        assert_eq!(parsed.1, 558425129);
+        assert_eq!(parsed.2, Some(18423104));
+        assert_eq!(parsed.3, Some(24));
+
+        // total_bytes 为 NA 时自动回退到 total_bytes_estimate
+        let est = parse_rbit_progress_payload("2048|NA|40960|NA|NA").unwrap();
+        assert_eq!(est.0, 2048);
+        assert_eq!(est.1, 40960);
+        assert_eq!(est.2, None);
+        assert_eq!(est.3, None);
     }
 }
