@@ -25,6 +25,8 @@ use crate::html_media::{
 const MIN_SPLIT_SIZE: u64 = 1024 * 1024; // 1 MiB
 /// 单个分片网络写缓冲刷新粒度
 const FLUSH_THRESHOLD_BYTES: usize = 256 * 1024; // 256 KiB
+/// 百度网盘 PCS 节点单次 Range 窗口上限（实测超过 ~5 MiB 会触发 403 error_code:31326 hitcode:104）
+const BAIDU_MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024; // 4 MiB
 
 const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 上限
 
@@ -468,11 +470,19 @@ impl HttpManager {
             rec.error = None;
         }
 
+        let skip_head = matches!(source, HttpTaskSource::BaiduPan { .. });
         let fresh = refresher(source).await?;
         let mut last_err: Option<anyhow::Error> = None;
         let mut picked: Option<(String, ProbeInfo)> = None;
         for candidate in &fresh.urls {
-            match probe_http_resource(&self.client, candidate, &fresh.headers).await {
+            match probe_http_resource(
+                &self.client,
+                candidate,
+                &fresh.headers,
+                skip_head || is_baidu_pcs_url(candidate),
+            )
+            .await
+            {
                 Ok(p) => {
                     picked = Some((candidate.clone(), p));
                     break;
@@ -784,7 +794,14 @@ impl HttpManager {
             id
         };
 
-        let mut probe = match probe_http_resource(&self.client, url.trim(), &headers).await {
+        let mut probe = match probe_http_resource(
+            &self.client,
+            url.trim(),
+            &headers,
+            is_baidu_pcs_url(url.trim()),
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
                 if let Ok(mut g) = self.inner.write()
@@ -855,7 +872,7 @@ impl HttpManager {
                     headers.referer = Some(probe.final_url.clone());
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if let Ok(img_probe) =
-                        probe_http_resource(&self.client, &img_url, &headers).await
+                        probe_http_resource(&self.client, &img_url, &headers, false).await
                     {
                         probe = img_probe;
                         resolved_from_html = true;
@@ -1034,7 +1051,13 @@ impl HttpManager {
                     rec.headers.clone(),
                 )
             };
-            let probe = probe_http_resource(&self.client, &url, &headers).await?;
+            let probe = probe_http_resource(
+                &self.client,
+                &url,
+                &headers,
+                is_baidu_pcs_url(&url),
+            )
+            .await?;
             let raw_filename = probe.filename.unwrap_or_else(|| format!("download_{id}.bin"));
             let safe_filename = sanitize_filename(&raw_filename);
             let final_path = unique_target_path(&output_folder, &safe_filename);
@@ -1245,6 +1268,19 @@ impl HttpManager {
             );
         }
 
+        let initial_downloaded = if rec.single_stream {
+            0
+        } else {
+            rec.downloaded_bytes()
+        };
+        let max_range_chunk = if matches!(rec.source, Some(HttpTaskSource::BaiduPan { .. }))
+            || is_baidu_pcs_url(&rec.final_url)
+        {
+            Some(BAIDU_MAX_RANGE_CHUNK)
+        } else {
+            None
+        };
+
         let mgr = self.clone();
         tokio::spawn(async move {
             let mut join_handles = Vec::new();
@@ -1273,6 +1309,7 @@ impl HttpManager {
                         seg,
                         single_stream,
                         etag.as_deref(),
+                        max_range_chunk,
                         counter,
                         &limiter,
                         &mut rx,
@@ -1321,6 +1358,14 @@ impl HttpManager {
                 g.speeds.remove(&id);
 
                 if let Some(err_msg) = first_error {
+                    // 若本轮下载已有实际进度（例如长时间下载后 dlink 8 小时自然过期），重置连续自动续签计数
+                    let progressed = g
+                        .tasks
+                        .get(&id)
+                        .is_some_and(|t| t.downloaded_bytes() > initial_downloaded);
+                    if progressed {
+                        g.auto_refresh_attempts.remove(&id);
+                    }
                     let can_retry = g.tasks.get(&id).is_some_and(|t| t.source.is_some())
                         && looks_like_link_expired(&err_msg)
                         && g.auto_refresh_attempts.get(&id).copied().unwrap_or(0)
@@ -1388,6 +1433,7 @@ async fn download_segment_with_retry(
     seg: HttpSegmentState,
     single_stream: bool,
     expected_etag: Option<&str>,
+    max_range_chunk: Option<u64>,
     counter: Arc<AtomicU64>,
     limiter: &AsyncRateLimiter,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -1400,6 +1446,7 @@ async fn download_segment_with_retry(
             return Ok(());
         }
 
+        let before = counter.load(Ordering::Relaxed);
         let res = download_segment_once(
             client,
             url,
@@ -1408,6 +1455,7 @@ async fn download_segment_with_retry(
             &seg,
             single_stream,
             expected_etag,
+            max_range_chunk,
             &counter,
             limiter,
             cancel_rx,
@@ -1420,7 +1468,13 @@ async fn download_segment_with_retry(
                 if *cancel_rx.borrow() {
                     return Ok(());
                 }
-                attempt += 1;
+                let after = counter.load(Ordering::Relaxed);
+                if after > before {
+                    // 本轮已取得实际数据进度，重置连续失败计数，防止超大文件偶发断流耗尽重试次数
+                    attempt = 1;
+                } else {
+                    attempt += 1;
+                }
                 let err_text = format!("{e:#}");
                 // 403 / 401 / 410 等临时链接失效类错误立即返回，交由外层触发自动续签，不空等退避重试
                 if single_stream || looks_like_link_expired(&err_text) || attempt > MAX_RETRIES {
@@ -1440,6 +1494,36 @@ async fn download_segment_with_retry(
     }
 }
 
+/// 读取错误响应体的简短文本摘要（限长且带超时），便于定位 CDN 错误码（如 31326 / hitcode）
+async fn read_error_body_snippet(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::with_capacity(256);
+    let read_fut = async {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let take = chunk.len().min(256usize.saturating_sub(buf.len()));
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= 256 {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), read_fut).await;
+    let text = String::from_utf8_lossy(&buf);
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        String::new()
+    } else {
+        let truncated: String = compact.chars().take(160).collect();
+        format!(" - {truncated}")
+    }
+}
+
+fn is_baidu_pcs_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "baidupcs.com" || h.ends_with(".baidupcs.com"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_segment_once(
     client: &Client,
@@ -1449,45 +1533,72 @@ async fn download_segment_once(
     seg: &HttpSegmentState,
     single_stream: bool,
     expected_etag: Option<&str>,
+    max_range_chunk: Option<u64>,
     counter: &Arc<AtomicU64>,
     limiter: &AsyncRateLimiter,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let already = counter.load(Ordering::Relaxed);
-    if !single_stream && already >= seg.total_len(false) {
+    if single_stream {
+        let req = apply_extra_headers(client.get(url), headers);
+        let mut resp = tokio::select! {
+            r = req.send() => r.context("HTTP 连接失败")?,
+            _ = cancel_rx.changed() => return Ok(()),
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let detail = read_error_body_snippet(resp).await;
+            bail!("服务器返回错误状态码: {status}{detail}");
+        }
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(part_path)
+            .await
+            .with_context(|| format!("打开分片写入句柄失败: {}", part_path.display()))?;
+        file.seek(SeekFrom::Start(0)).await?;
+
+        let mut buf = Vec::with_capacity(FLUSH_THRESHOLD_BYTES);
+        let mut written_in_seg = 0u64;
+
+        loop {
+            let next_chunk = tokio::select! {
+                c = resp.chunk() => c.context("读取响应数据流失败")?,
+                _ = cancel_rx.changed() => {
+                    if !buf.is_empty() {
+                        file.write_all(&buf).await?;
+                        written_in_seg += buf.len() as u64;
+                        counter.store(written_in_seg, Ordering::Relaxed);
+                        buf.clear();
+                    }
+                    file.flush().await?;
+                    return Ok(());
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            limiter.acquire(chunk.len()).await;
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= FLUSH_THRESHOLD_BYTES {
+                file.write_all(&buf).await?;
+                written_in_seg += buf.len() as u64;
+                counter.store(written_in_seg, Ordering::Relaxed);
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            file.write_all(&buf).await?;
+            written_in_seg += buf.len() as u64;
+            counter.store(written_in_seg, Ordering::Relaxed);
+        }
+        file.flush().await?;
         return Ok(());
     }
 
-    let mut req = apply_extra_headers(client.get(url), headers);
-    let write_offset = if single_stream {
-        0u64
-    } else {
-        let range_start = seg.start + already;
-        req = req.header(RANGE, format!("bytes={range_start}-{}", seg.end));
-        range_start
-    };
-
-    let mut resp = tokio::select! {
-        r = req.send() => r.context("HTTP 连接失败")?,
-        _ = cancel_rx.changed() => return Ok(()),
-    };
-
-    let status = resp.status();
-    if single_stream {
-        if !status.is_success() {
-            bail!("服务器返回错误状态码: {status}");
-        }
-    } else if status == StatusCode::PARTIAL_CONTENT {
-        if let Some(exp) = expected_etag
-            && let Some(actual) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
-            && actual != exp
-        {
-            bail!("远端文件 ETag 已变更（源文件已更新），请删除任务重新下载");
-        }
-    } else if status == StatusCode::OK && seg.index == 0 && already == 0 {
-        // 某些单分片场景服务器忽略 Range 直接返回 200 OK，允许继续写入
-    } else {
-        bail!("服务器未返回 206 分片响应（实际返回 {status}），可能不支持断点续传");
+    let target_len = seg.total_len(false);
+    let mut written_in_seg = counter.load(Ordering::Relaxed);
+    if written_in_seg >= target_len {
+        return Ok(());
     }
 
     let mut file = OpenOptions::new()
@@ -1495,67 +1606,117 @@ async fn download_segment_once(
         .open(part_path)
         .await
         .with_context(|| format!("打开分片写入句柄失败: {}", part_path.display()))?;
-    file.seek(SeekFrom::Start(write_offset)).await?;
+    file.seek(SeekFrom::Start(seg.start + written_in_seg)).await?;
 
     let mut buf = Vec::with_capacity(FLUSH_THRESHOLD_BYTES);
-    let mut written_in_seg = already;
-    let target_len = seg.total_len(single_stream);
 
-    loop {
-        let next_chunk = tokio::select! {
-            c = resp.chunk() => c.context("读取响应数据流失败")?,
+    while written_in_seg < target_len {
+        if *cancel_rx.borrow() {
+            file.flush().await?;
+            return Ok(());
+        }
+
+        let range_start = seg.start + written_in_seg;
+        let range_end = match max_range_chunk {
+            Some(cap) if cap > 0 => range_start
+                .saturating_add(cap.saturating_sub(1))
+                .min(seg.end),
+            _ => seg.end,
+        };
+        let window_target = range_end - range_start + 1;
+
+        let req = apply_extra_headers(client.get(url), headers)
+            .header(RANGE, format!("bytes={range_start}-{range_end}"));
+
+        let mut resp = tokio::select! {
+            r = req.send() => r.context("HTTP 连接失败")?,
             _ = cancel_rx.changed() => {
-                if !buf.is_empty() {
-                    file.write_all(&buf).await?;
-                    written_in_seg += buf.len() as u64;
-                    counter.store(written_in_seg, Ordering::Relaxed);
-                    buf.clear();
-                }
                 file.flush().await?;
                 return Ok(());
             }
         };
 
-        let Some(chunk) = next_chunk else {
-            break;
-        };
+        let status = resp.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            if let Some(exp) = expected_etag
+                && let Some(actual) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
+                && actual != exp
+            {
+                bail!("远端文件 ETag 已变更（源文件已更新），请删除任务重新下载");
+            }
+        } else if status == StatusCode::OK
+            && seg.index == 0
+            && written_in_seg == 0
+            && max_range_chunk.is_none()
+        {
+            // 某些单分片场景服务器忽略 Range 直接返回 200 OK，允许继续写入
+        } else {
+            let detail = read_error_body_snippet(resp).await;
+            bail!(
+                "服务器未返回 206 分片响应（实际返回 {status}{detail}），可能不支持断点续传"
+            );
+        }
 
-        // 防止部分不规范服务器多吐字节越界覆盖下一分片
-        let slice: &[u8] = if !single_stream {
-            let remain = target_len.saturating_sub(written_in_seg + buf.len() as u64) as usize;
+        let mut window_written = 0u64;
+
+        loop {
+            let next_chunk = tokio::select! {
+                c = resp.chunk() => c.context("读取响应数据流失败")?,
+                _ = cancel_rx.changed() => {
+                    if !buf.is_empty() {
+                        file.write_all(&buf).await?;
+                        written_in_seg += buf.len() as u64;
+                        counter.store(written_in_seg, Ordering::Relaxed);
+                        buf.clear();
+                    }
+                    file.flush().await?;
+                    return Ok(());
+                }
+            };
+
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+
+            // 防止部分不规范服务器多吐字节越界覆盖下一窗口/分片
+            let remain = window_target.saturating_sub(window_written + buf.len() as u64) as usize;
             if remain == 0 {
                 break;
             }
-            &chunk[..chunk.len().min(remain)]
-        } else {
-            &chunk[..]
-        };
+            let slice = &chunk[..chunk.len().min(remain)];
 
-        limiter.acquire(slice.len()).await;
-        buf.extend_from_slice(slice);
+            limiter.acquire(slice.len()).await;
+            buf.extend_from_slice(slice);
 
-        if buf.len() >= FLUSH_THRESHOLD_BYTES {
+            if buf.len() >= FLUSH_THRESHOLD_BYTES {
+                file.write_all(&buf).await?;
+                let n = buf.len() as u64;
+                written_in_seg += n;
+                window_written += n;
+                counter.store(written_in_seg, Ordering::Relaxed);
+                buf.clear();
+            }
+        }
+
+        if !buf.is_empty() {
             file.write_all(&buf).await?;
-            written_in_seg += buf.len() as u64;
+            let n = buf.len() as u64;
+            written_in_seg += n;
+            window_written += n;
             counter.store(written_in_seg, Ordering::Relaxed);
             buf.clear();
         }
+
+        if window_written < window_target {
+            file.flush().await?;
+            bail!(
+                "分片 #{} 提前断流（已收到 {written_in_seg} / {target_len} 字节）",
+                seg.index
+            );
+        }
     }
 
-    if !buf.is_empty() {
-        file.write_all(&buf).await?;
-        written_in_seg += buf.len() as u64;
-        counter.store(written_in_seg, Ordering::Relaxed);
-    }
     file.flush().await?;
-
-    if !single_stream && written_in_seg < target_len {
-        bail!(
-            "分片 #{} 提前断流（已收到 {written_in_seg} / {target_len} 字节）",
-            seg.index
-        );
-    }
-
     Ok(())
 }
 
@@ -1598,12 +1759,14 @@ async fn probe_http_resource(
     client: &Client,
     url: &str,
     extra_headers: &HttpRequestHeaders,
+    skip_head: bool,
 ) -> anyhow::Result<ProbeInfo> {
-    // 先尝试 HEAD 探测
-    if let Ok(resp) = apply_extra_headers(client.head(url), extra_headers)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
+    // 先尝试 HEAD 探测（百度网盘 PCS 节点会直接 403 拒绝 HEAD，skip_head 时跳过省一次无效 RTT）
+    if !skip_head
+        && let Ok(resp) = apply_extra_headers(client.head(url), extra_headers)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
         && resp.status().is_success()
     {
         let final_url = resp.url().to_string();
@@ -1656,8 +1819,39 @@ async fn probe_http_resource(
         .context("连接 HTTP 服务器失败")?;
 
     let status = resp.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE
+        && resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+            == Some(0)
+    {
+        let final_url = resp.url().to_string();
+        let headers = resp.headers();
+        return Ok(ProbeInfo {
+            final_url,
+            filename: extract_filename_from_cd(headers)
+                .or_else(|| extract_filename_from_url(resp.url())),
+            content_type: headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string()),
+            total_bytes: Some(0),
+            accept_ranges: true,
+            etag: headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string()),
+            last_modified: headers
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string()),
+        });
+    }
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-        bail!("HTTP 探测失败，服务器返回状态码: {status}");
+        let detail = read_error_body_snippet(resp).await;
+        bail!("HTTP 探测失败，服务器返回状态码: {status}{detail}");
     }
 
     let final_url = resp.url().to_string();
@@ -2491,6 +2685,179 @@ mod tests {
         let written = std::fs::read(tmp_dir.join("archive.bin")).unwrap();
         assert_eq!(written.len(), payload.len());
         assert_eq!(written, payload);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_baidu_pan_max_range_chunk_4mib_windowing() {
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Method, Response};
+        use axum::{Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        // 10 MiB 负载 + 2 线程 => 每段 5 MiB，必然大于 4 MiB 窗口上限，触发每段多次滑动窗口请求
+        let payload_len = 10 * 1024 * 1024usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+                .collect(),
+        );
+        let head_hits = Arc::new(AtomicUsize::new(0));
+        let range_hits = Arc::new(AtomicUsize::new(0));
+        let max_seen_span = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/pcs/file",
+            get({
+                let data = payload.clone();
+                let head_hits = head_hits.clone();
+                let range_hits = range_hits.clone();
+                let max_seen_span = max_seen_span.clone();
+                move |method: Method, hdrs: HeaderMap| {
+                    let data = data.clone();
+                    let head_hits = head_hits.clone();
+                    let range_hits = range_hits.clone();
+                    let max_seen_span = max_seen_span.clone();
+                    async move {
+                        if method == Method::HEAD {
+                            head_hits.fetch_add(1, Ordering::SeqCst);
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::from("head forbidden"))
+                                .unwrap();
+                        }
+                        let Some(range_val) = hdrs.get("range").and_then(|v| v.to_str().ok())
+                        else {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::from(
+                                    r#"{"error_code":31326,"error_msg":"user is not authorized, hitcode:104"}"#,
+                                ))
+                                .unwrap();
+                        };
+                        let Some(spec) = range_val.strip_prefix("bytes=") else {
+                            return Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        let Some((s, e)) = spec.split_once('-') else {
+                            return Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) else {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::from(
+                                    r#"{"error_code":31326,"error_msg":"user is not authorized, hitcode:104"}"#,
+                                ))
+                                .unwrap();
+                        };
+                        let end = end.min(data.len() - 1);
+                        let span = end.saturating_sub(start).saturating_add(1);
+                        max_seen_span.fetch_max(span, Ordering::SeqCst);
+                        if span as u64 > BAIDU_MAX_RANGE_CHUNK {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::from(
+                                    r#"{"error_code":31326,"error_msg":"user is not authorized, hitcode:104"}"#,
+                                ))
+                                .unwrap();
+                        }
+                        range_hits.fetch_add(1, Ordering::SeqCst);
+                        let slice = data[start..=end].to_vec();
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+                            .header(CONTENT_LENGTH, slice.len())
+                            .header(ACCEPT_RANGES, "bytes")
+                            .body(Body::from(slice))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbit_baidu_window_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mgr = HttpManager::load_or_new(client, tmp_dir.join("http_tasks.json"), 0);
+        mgr.set_link_refresher(Arc::new(move |_src| {
+            Box::pin(async move {
+                Ok(RefreshedLink {
+                    urls: vec![format!("http://{addr}/pcs/file")],
+                    headers: HttpRequestHeaders::default(),
+                })
+            })
+        }));
+
+        let id = mgr
+            .add_deferred_sourced_task(
+                "large_baidu.rar",
+                Some(payload_len as u64),
+                tmp_dir.clone(),
+                2,
+                HttpRequestHeaders::default(),
+                HttpTaskSource::BaiduPan {
+                    path: "/test/large_baidu.rar".to_string(),
+                    fs_id: 9527,
+                },
+            )
+            .unwrap();
+
+        mgr.resume(id).await.unwrap();
+
+        let mut completed = false;
+        for _ in 0..120 {
+            let (snaps, _) = mgr.snapshot();
+            if let Some(s) = snaps.iter().find(|x| x.id == id) {
+                assert_ne!(
+                    s.status,
+                    HttpTaskStatus::Error,
+                    "百度网盘 4 MiB 窗口下载不应失败: {:?}",
+                    s.error
+                );
+                if s.status == HttpTaskStatus::Completed {
+                    completed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(completed, "10 MiB 百度网盘任务应通过 4 MiB 窗口切分顺利完成");
+        assert_eq!(
+            head_hits.load(Ordering::SeqCst),
+            0,
+            "百度网盘任务探测应跳过 HEAD 直接使用 Range GET"
+        );
+        assert!(
+            max_seen_span.load(Ordering::SeqCst) as u64 <= BAIDU_MAX_RANGE_CHUNK,
+            "任意单次 Range 请求跨度不得超过 4 MiB"
+        );
+        assert!(
+            range_hits.load(Ordering::SeqCst) >= 5,
+            "1 次 bytes=0-0 探测 + 2 段×2 窗口应至少产生 5 次 Range 请求"
+        );
+
+        let written = std::fs::read(tmp_dir.join("large_baidu.rar")).unwrap();
+        assert_eq!(written.len(), payload.len());
+        assert_eq!(written, *payload);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
