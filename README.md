@@ -73,11 +73,12 @@
 1. 前往 [Releases](https://github.com/lijian616c-coder/rbit/releases) 下载 `rbit-v*-windows-x86_64-portable.zip` 并解压到任意目录；
 2. 双击 `rbit.exe` 即可运行（默认开启绿色便携模式）。
 
-### 方式二：安装配套浏览器扩展（Chrome / Edge）
+### 方式二：安装配套浏览器扩展（`v0.3.0`，Chrome / Edge）
 
 1. 在浏览器地址栏打开 `chrome://extensions/`（Edge 打开 `edge://extensions/`）；
 2. 打开「开发人员模式」；
-3. 点击「加载已解压的扩展程序」，选择 `browser-extension` 目录即可。
+3. 点击「加载已解压的扩展程序」，选择 `browser-extension` 目录即可；
+4. 如需使用**百度网盘模块**：安装扩展后在浏览器正常登录 `pan.baidu.com` 即自动同步登录态，打开任意分享页可点击右下角 **「用清流下载」** 一键转存并下载。
 
 ### 方式三：启用可选视频站点引擎（`tools/` 目录）
 
@@ -105,7 +106,10 @@ cargo run
 # 编译发布版单文件 EXE（Windows 下自动隐藏控制台黑框）
 cargo build --release
 
-# 一键打包绿色便携 ZIP 包（输出在 dist/ 目录）
+# 可选：编译不含百度网盘模块的纯下载器版本
+cargo build --release --no-default-features
+
+# 一键打包绿色便携 ZIP 包（输出在 dist/ 目录，默认 v0.2.0）
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 
@@ -120,7 +124,7 @@ rbit/
 │   ├── single_instance.rs      # Windows 命名互斥量与回环唤醒已有窗口
 │   ├── tray.rs                 # 系统托盘图标、右键菜单与显示/隐藏控制
 │   ├── config.rs               # JSON 配置持久化与绿色便携模式检测
-│   ├── engine.rs               # 统一异步调度引擎（BT / HTTP / 视频 / 微信视频号）
+│   ├── engine.rs               # 统一异步调度引擎（BT / HTTP / 百度网盘 / 视频 / 微信视频号）
 │   ├── bt_history.rs           # 已完成 BT 任务归档记录（防止移走文件后误重下）
 │   ├── magnet_boost.rs         # 磁力极速解析（公共缓存 SHA-1 校验秒拉 + Leecher 预汇报 + 6 节点 DHT 引导）
 │   ├── http_dl.rs              # 多线程 Range 分片 HTTP 引擎、断点续传与种子内存直拉
