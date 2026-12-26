@@ -76,6 +76,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     /// 点击窗口关闭按钮 (X) 时弹出退出确认提示
     pub confirm_on_exit: bool,
+    /// BT 任务下载完成后自动暂停做种（方便直接解压/移动/删除文件，避免文件被占用）
+    pub bt_pause_on_complete: bool,
 }
 
 impl Default for AppConfig {
@@ -112,6 +114,7 @@ impl Default for AppConfig {
             dark_mode: true,
             minimize_to_tray: true,
             confirm_on_exit: true,
+            bt_pause_on_complete: false,
         }
     }
 }
@@ -176,6 +179,14 @@ impl AppConfig {
 
     pub fn video_tasks_file() -> PathBuf {
         Self::data_dir().join("video_tasks.json")
+    }
+
+    pub fn bt_completed_file() -> PathBuf {
+        Self::data_dir().join("bt_completed.json")
+    }
+
+    pub fn active_instance_file() -> PathBuf {
+        Self::data_dir().join("active_instance.json")
     }
 
     pub fn tools_dir() -> PathBuf {

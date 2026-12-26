@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod bt_history;
 mod config;
 mod engine;
 mod format;
 mod html_media;
 mod http_dl;
+mod single_instance;
+mod torrent_search;
 mod trackers;
 mod tray;
 mod ui;
@@ -135,6 +138,11 @@ fn setup_cjk_fonts(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     init_logging();
 
+    // 单实例保护：若后台（包括缩小在托盘中）已有 rbit 运行，直接将其呼出并置顶，本次重复启动立即退出
+    let Some(_instance_guard) = single_instance::acquire_or_activate_existing() else {
+        return Ok(());
+    };
+
     let config = AppConfig::load_or_default();
     let engine = EngineHandle::start(config.clone()).expect("启动下载引擎失败");
 
@@ -148,8 +156,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_icon(Arc::new(build_app_icon()))
-            .with_inner_size([1240.0, 760.0])
-            .with_min_inner_size([920.0, 560.0])
+            .with_inner_size([1320.0, 800.0])
+            .with_min_inner_size([960.0, 580.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "rbit 下载助手",
-  "version": "0.1.2",
-  "description": "配合纯净 Rust 下载器 rbit：网页下载自动接管、右键单链下载、按扩展名自选批量下载、网页音视频流嗅探。",
+  "version": "0.2.0",
+  "description": "配合纯净 Rust 下载器 rbit：网页下载自动接管、右键单链下载、按扩展名批量下载、网页音视频嗅探、正文提取与多章节合并。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use url::form_urlencoded;
 
 use crate::bridge::spawn_bridge_server;
+use crate::bt_history::{BtCompletedStore, CompletedBtRecord};
 use crate::config::AppConfig;
 use crate::format::kib_to_bps;
 use crate::http_dl::{
@@ -36,6 +37,7 @@ use crate::wechat_channels::{WeChatChannelsManager, WeChatChannelsSnapshot};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskKey {
     Bt(usize),
+    BtArchived(u64),
     Http(u64),
     Video(u64),
 }
@@ -190,6 +192,8 @@ pub struct TrackerStateView {
 pub struct PendingAddView {
     pub id: u64,
     pub label: String,
+    pub full_url: String,
+    pub started_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +217,7 @@ pub struct EngineSnapshot {
 }
 
 pub enum EngineCommand {
+    TorrentSearch(crate::torrent_search::Request),
     AddLink {
         url: String,
         mode: AddLinkMode,
@@ -243,6 +248,12 @@ pub enum EngineCommand {
         keys: Vec<TaskKey>,
         delete_files: bool,
     },
+    CancelPendingAdd(u64),
+    CancelAllPendingAdds,
+    Notify {
+        is_error: bool,
+        text: String,
+    },
     UpdateOnlyFiles {
         id: usize,
         file_indices: HashSet<usize>,
@@ -270,6 +281,18 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, mpsc::UnboundedReceiver<EngineCommand>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = Self {
+            tx,
+            snapshot: Default::default(),
+            repaint_ctx: Default::default(),
+            runtime: None,
+        };
+        (handle, rx)
+    }
+
     pub fn start(initial_config: AppConfig) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -496,6 +519,7 @@ fn collect_snapshot(
     http_mgr: &HttpManager,
     video_mgr: &VideoManager,
     wx_mgr: &WeChatChannelsManager,
+    bt_archived: &[CompletedBtRecord],
     selected_key: Option<TaskKey>,
     public_trackers: &[String],
     custom_trackers: &[String],
@@ -546,11 +570,15 @@ fn collect_snapshot(
     };
 
     let list = api.api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
-    let mut tasks = Vec::with_capacity(list.torrents.len() + http_tasks.len() + video_tasks.len());
+    let mut tasks = Vec::with_capacity(
+        list.torrents.len() + bt_archived.len() + http_tasks.len() + video_tasks.len(),
+    );
 
     // 1. 收集所有 BT 任务
+    let mut live_bt_hashes = HashSet::new();
     for t in list.torrents {
         let Some(id) = t.id else { continue };
+        live_bt_hashes.insert(t.info_hash.to_ascii_lowercase());
         let name = t
             .name
             .filter(|n| !n.trim().is_empty())
@@ -756,11 +784,41 @@ fn collect_snapshot(
         });
     }
 
-    // 按协议+ID 稳定排序（BT -> HTTP -> 视频，各自按 ID 递增）
+    // 4. 收集已归档的已完成 BT 任务（原文件已被用户解压删除或移走，不重新下载）
+    for a in bt_archived {
+        if live_bt_hashes.contains(&a.info_hash) {
+            continue;
+        }
+        tasks.push(TaskRowView {
+            key: TaskKey::BtArchived(a.id),
+            protocol: TaskProtocol::Bt,
+            source_id: a.info_hash.clone(),
+            name: a.name.clone(),
+            output_folder: a.output_folder.to_string_lossy().into_owned(),
+            status: TaskStatusKind::Completed,
+            error: None,
+            progress_bytes: a.total_bytes,
+            total_bytes: a.total_bytes,
+            uploaded_bytes: a.uploaded_bytes,
+            finished: true,
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            eta_secs: Some(0),
+            conn_summary: "已完成(文件已移走)".to_string(),
+            live_peers: 0,
+            live_seeders: 0,
+            seen_peers: 0,
+            total_pieces: 0,
+            downloaded_pieces: 0,
+        });
+    }
+
+    // 按协议+ID 稳定排序（BT -> BT归档 -> HTTP -> 视频，各自按 ID 递增）
     tasks.sort_by_key(|t| match t.key {
         TaskKey::Bt(id) => (0u8, id as u64),
-        TaskKey::Http(id) => (1u8, id),
-        TaskKey::Video(id) => (2u8, id),
+        TaskKey::BtArchived(id) => (1u8, id),
+        TaskKey::Http(id) => (2u8, id),
+        TaskKey::Video(id) => (3u8, id),
     });
 
     // 仅为当前选中任务收集详情
@@ -840,7 +898,7 @@ fn collect_snapshot(
             .into_iter()
             .find(|v| v.id == vid)
             .map(SelectedDetailView::Video),
-        None => None,
+        Some(TaskKey::BtArchived(_)) | None => None,
     };
 
     let merged_count = merge_trackers(public_trackers, custom_trackers).len();
@@ -898,6 +956,18 @@ async fn run_engine_loop(
     let mut tracker_status = format!("已从本地/内置加载 {} 条 Tracker", public_trackers.len());
     let mut syncing_trackers = false;
 
+    // 启动 librqbit 前先检查已完成 BT 记录：若用户已将下载好的文件解压删除或移走，自动从 session.json 摘除并归档，绝不重新下载
+    let mut bt_history = BtCompletedStore::load_or_new(AppConfig::bt_completed_file());
+    let pruned_bt_names =
+        bt_history.prune_moved_completed_from_session(&AppConfig::session_persistence_dir());
+    if !pruned_bt_names.is_empty() {
+        tracing::info!(
+            "启动前自动归档 {} 个本地文件已移走的已完成 BT 任务: {:?}",
+            pruned_bt_names.len(),
+            pruned_bt_names
+        );
+    }
+
     let initial_merged = merge_trackers(&public_trackers, &config.custom_trackers);
 
     let session = match create_session(&config, &initial_merged).await {
@@ -916,6 +986,7 @@ async fn run_engine_loop(
     let api = Api::new(session.clone(), None);
     let mut selected_key: Option<TaskKey> = None;
     let pending_adds = Arc::new(RwLock::new(Vec::<PendingAddView>::new()));
+    let pending_cancels = Arc::new(RwLock::new(HashMap::<u64, watch::Sender<bool>>::new()));
     let mut next_pending_id: u64 = 1;
     let mut tick_count: u64 = 0;
 
@@ -949,6 +1020,18 @@ async fn run_engine_loop(
         let _ = self_tx.send(EngineCommand::RefreshTrackers);
     }
 
+    if !pruned_bt_names.is_empty() {
+        push_toast(
+            &snapshot,
+            &repaint_ctx,
+            false,
+            format!(
+                "已自动归档 {} 个已完成但本地文件已移走的 BT 任务，防止重复下载",
+                pruned_bt_names.len()
+            ),
+        );
+    }
+
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -959,11 +1042,13 @@ async fn run_engine_loop(
             .map(|g| g.toasts.clone())
             .unwrap_or_default();
         let pendings = pending_adds.read().map(|p| p.clone()).unwrap_or_default();
+        let archived_bt = bt_history.archived_records();
         let fresh = collect_snapshot(
             &api,
             &http_mgr,
             &video_mgr,
             &wx_mgr,
+            &archived_bt,
             selected_key,
             &public_trackers,
             &config.custom_trackers,
@@ -986,8 +1071,9 @@ async fn run_engine_loop(
         tokio::select! {
             _ = tick.tick() => {
                 tick_count += 1;
-                // 每 5 秒将 HTTP/视频断点进度定期落盘，断电也不丢断点
-                if tick_count.is_multiple_of(10) {
+                // 定期记录已完成 BT 文件清单（用于重启防重下）并将 HTTP/视频断点落盘
+                if tick_count == 2 || tick_count.is_multiple_of(10) {
+                    sync_completed_bt_history(&api, &mut bt_history, config.bt_pause_on_complete).await;
                     http_mgr.save_state();
                     video_mgr.save_state();
                     video_tools = VideoToolsStatus::detect();
@@ -1010,6 +1096,12 @@ async fn run_engine_loop(
                 match cmd {
                     EngineCommand::Shutdown => {
                         tracing::info!("收到退出信号，正在保存断点、还原代理并优雅关闭引擎...");
+                        if let Ok(mut cancels) = pending_cancels.write() {
+                            for (_, tx) in cancels.drain() {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        sync_completed_bt_history(&api, &mut bt_history, false).await;
                         let _ = bridge_shutdown_tx.send(true);
                         wx_mgr.shutdown();
                         http_mgr.shutdown();
@@ -1017,9 +1109,61 @@ async fn run_engine_loop(
                         session.stop().await;
                         break;
                     }
+                    EngineCommand::CancelPendingAdd(pid) => {
+                        let canceled = if let Ok(mut cancels) = pending_cancels.write() {
+                            if let Some(tx) = cancels.remove(&pid) {
+                                let _ = tx.send(true);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if let Ok(mut p) = pending_adds.write() {
+                            p.retain(|x| x.id != pid);
+                        }
+                        if canceled {
+                            push_toast(&snapshot, &repaint_ctx, false, "已取消解析磁力元数据");
+                        }
+                        force_refresh = true;
+                    }
+                    EngineCommand::CancelAllPendingAdds => {
+                        let mut count = 0usize;
+                        if let Ok(mut cancels) = pending_cancels.write() {
+                            count = cancels.len();
+                            for (_, tx) in cancels.drain() {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        if let Ok(mut p) = pending_adds.write() {
+                            count = count.max(p.len());
+                            p.clear();
+                        }
+                        if count > 0 {
+                            push_toast(
+                                &snapshot,
+                                &repaint_ctx,
+                                false,
+                                format!("已取消全部 {count} 个正在解析的磁力任务"),
+                            );
+                        }
+                        force_refresh = true;
+                    }
+                    EngineCommand::Notify { is_error, text } => {
+                        push_toast(&snapshot, &repaint_ctx, is_error, text);
+                        force_refresh = true;
+                    }
                     EngineCommand::SelectTask(key) => {
                         selected_key = key;
                         force_refresh = true;
+                    }
+                    EngineCommand::TorrentSearch(request) => {
+                        let ctx = repaint_ctx.clone();
+                        tokio::spawn(async move {
+                            request.run().await;
+                            request_repaint(&ctx);
+                        });
                     }
                     EngineCommand::RefreshTrackers => {
                         if !syncing_trackers {
@@ -1153,22 +1297,29 @@ async fn run_engine_loop(
                             };
                             let pending_id = next_pending_id;
                             next_pending_id += 1;
-                            let short_label = if raw_trimmed.len() > 48 {
-                                format!("{}...", &raw_trimmed[..48])
-                            } else {
-                                raw_trimmed.clone()
-                            };
+                            let short_label = extract_pending_bt_label(&raw_trimmed);
 
+                            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+                            if let Ok(mut cancels) = pending_cancels.write() {
+                                cancels.insert(pending_id, cancel_tx);
+                            }
                             if let Ok(mut p) = pending_adds.write() {
-                                p.push(PendingAddView { id: pending_id, label: short_label });
+                                p.push(PendingAddView {
+                                    id: pending_id,
+                                    label: short_label,
+                                    full_url: raw_trimmed.clone(),
+                                    started_at: Instant::now(),
+                                });
                             }
                             push_toast(&snapshot, &repaint_ctx, false, "正在解析磁力/种子元数据...");
 
                             let sess = session.clone();
+                            let api_clone = api.clone();
                             let client_clone = http_client.clone();
                             let snap = snapshot.clone();
                             let rctx = repaint_ctx.clone();
                             let p_list = pending_adds.clone();
+                            let p_cancels = pending_cancels.clone();
                             let trackers_opt = if active_trackers.is_empty() { None } else { Some(active_trackers) };
 
                             tokio::spawn(async move {
@@ -1180,19 +1331,48 @@ async fn run_engine_loop(
                                     ..Default::default()
                                 };
                                 // HTTP(S) .torrent 链接统一携带浏览器 Cookie/Referer/UA 在内存中拉取字节后直接开下正片
-                                let add_res = if is_http_torrent_url {
-                                    match fetch_torrent_bytes(&client_clone, &final_url, &headers).await {
-                                        Ok(bytes) => {
-                                            sess.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await
+                                let add_fut = async {
+                                    if is_http_torrent_url {
+                                        match fetch_torrent_bytes(&client_clone, &final_url, &headers).await {
+                                            Ok(bytes) => {
+                                                sess.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await
+                                            }
+                                            Err(e) => Err(e),
                                         }
-                                        Err(e) => Err(e),
+                                    } else {
+                                        sess.add_torrent(AddTorrent::from_url(final_url), Some(opts)).await
                                     }
-                                } else {
-                                    sess.add_torrent(AddTorrent::from_url(final_url), Some(opts)).await
                                 };
+
+                                let maybe_res = tokio::select! {
+                                    res = add_fut => Some(res),
+                                    _ = cancel_rx.changed() => None,
+                                };
+
+                                if let Ok(mut cancels) = p_cancels.write() {
+                                    cancels.remove(&pending_id);
+                                }
                                 if let Ok(mut p) = p_list.write() {
                                     p.retain(|x| x.id != pending_id);
                                 }
+
+                                let Some(add_res) = maybe_res else {
+                                    // 用户主动取消解析
+                                    request_repaint(&rctx);
+                                    return;
+                                };
+
+                                // 极短竞态兜底：若刚完成解析的同时已被用户取消，自动从会话撤回
+                                if *cancel_rx.borrow() {
+                                    if let Ok(AddTorrentResponse::Added(tid, _)) = add_res {
+                                        let _ = api_clone
+                                            .api_torrent_action_forget(TorrentIdOrHash::Id(tid))
+                                            .await;
+                                    }
+                                    request_repaint(&rctx);
+                                    return;
+                                }
+
                                 match add_res {
                                     Ok(AddTorrentResponse::Added(_, handle)) => {
                                         let name = handle.name().unwrap_or_else(|| handle.info_hash().as_string());
@@ -1340,6 +1520,7 @@ async fn run_engine_loop(
                                     push_toast(&snapshot, &repaint_ctx, true, format!("暂停失败：{e}"));
                                 }
                             }
+                            TaskKey::BtArchived(_) => {}
                             TaskKey::Http(id) => {
                                 http_mgr.pause(id);
                             }
@@ -1356,6 +1537,7 @@ async fn run_engine_loop(
                                     push_toast(&snapshot, &repaint_ctx, true, format!("继续失败：{e}"));
                                 }
                             }
+                            TaskKey::BtArchived(_) => {}
                             TaskKey::Http(id) => {
                                 let hmgr = http_mgr.clone();
                                 let snap = snapshot.clone();
@@ -1400,6 +1582,10 @@ async fn run_engine_loop(
                     EngineCommand::Delete { key, delete_files } => {
                         match key {
                             TaskKey::Bt(id) => {
+                                let removed_hash = api
+                                    .mgr_handle(TorrentIdOrHash::Id(id))
+                                    .ok()
+                                    .map(|h| h.info_hash().as_string());
                                 let res = if delete_files {
                                     api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await
                                 } else {
@@ -1407,6 +1593,9 @@ async fn run_engine_loop(
                                 };
                                 match res {
                                     Ok(_) => {
+                                        if let Some(h) = removed_hash {
+                                            bt_history.remove_by_hash(&h);
+                                        }
                                         if selected_key == Some(key) {
                                             selected_key = None;
                                         }
@@ -1421,6 +1610,13 @@ async fn run_engine_loop(
                                         push_toast(&snapshot, &repaint_ctx, true, format!("删除任务失败：{e}"));
                                     }
                                 }
+                            }
+                            TaskKey::BtArchived(aid) => {
+                                bt_history.remove_by_id(aid);
+                                if selected_key == Some(key) {
+                                    selected_key = None;
+                                }
+                                push_toast(&snapshot, &repaint_ctx, false, "已移除已归档的 BT 完成记录");
                             }
                             TaskKey::Http(id) => {
                                 http_mgr.delete(id, delete_files);
@@ -1452,11 +1648,13 @@ async fn run_engine_loop(
                     EngineCommand::DeleteBatch { keys, delete_files } => {
                         let total = keys.len();
                         let mut bt_ids = Vec::new();
+                        let mut bt_archived_ids = Vec::new();
                         let mut http_ids = Vec::new();
                         let mut video_ids = Vec::new();
                         for key in &keys {
                             match *key {
                                 TaskKey::Bt(id) => bt_ids.push(id),
+                                TaskKey::BtArchived(aid) => bt_archived_ids.push(aid),
                                 TaskKey::Http(id) => http_ids.push(id),
                                 TaskKey::Video(id) => video_ids.push(id),
                             }
@@ -1467,14 +1665,25 @@ async fn run_engine_loop(
 
                         let mut failed_bt = 0usize;
                         for id in bt_ids {
+                            let removed_hash = api
+                                .mgr_handle(TorrentIdOrHash::Id(id))
+                                .ok()
+                                .map(|h| h.info_hash().as_string());
                             let res = if delete_files {
                                 api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await
                             } else {
                                 api.api_torrent_action_forget(TorrentIdOrHash::Id(id)).await
                             };
-                            if res.is_err() {
+                            if res.is_ok() {
+                                if let Some(h) = removed_hash {
+                                    bt_history.remove_by_hash(&h);
+                                }
+                            } else {
                                 failed_bt += 1;
                             }
+                        }
+                        for aid in bt_archived_ids {
+                            bt_history.remove_by_id(aid);
                         }
                         http_mgr.delete_many(&http_ids, delete_files);
                         video_mgr.delete_many(&video_ids, delete_files);
@@ -1580,11 +1789,13 @@ async fn run_engine_loop(
                 .map(|g| g.toasts.clone())
                 .unwrap_or_default();
             let pendings = pending_adds.read().map(|p| p.clone()).unwrap_or_default();
+            let archived_bt = bt_history.archived_records();
             let fresh = collect_snapshot(
                 &api,
                 &http_mgr,
                 &video_mgr,
                 &wx_mgr,
+                &archived_bt,
                 selected_key,
                 &public_trackers,
                 &config.custom_trackers,
@@ -1600,6 +1811,76 @@ async fn run_engine_loop(
             }
             request_repaint(&repaint_ctx);
         }
+    }
+}
+
+/// 同步已 100% 完成的 BT 任务文件清单到 `bt_completed.json`，防止文件被解压/移走后重启自动重下
+async fn sync_completed_bt_history(
+    api: &Api,
+    bt_history: &mut BtCompletedStore,
+    pause_on_complete: bool,
+) {
+    let list = api.api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
+    for t in list.torrents {
+        let Some(id) = t.id else { continue };
+        let Some(st) = t.stats else { continue };
+        if !st.finished || st.total_bytes == 0 {
+            continue;
+        }
+        let name = t
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("InfoHash {}", &t.info_hash[..8.min(t.info_hash.len())]));
+        let files: Vec<String> = api
+            .api_torrent_details(TorrentIdOrHash::Id(id))
+            .ok()
+            .and_then(|d| d.files)
+            .map(|fs| {
+                fs.into_iter()
+                    .filter(|f| f.included)
+                    .map(|f| f.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let newly_finished = bt_history.record_completed(
+            &t.info_hash,
+            name,
+            PathBuf::from(&t.output_folder),
+            files,
+            st.total_bytes,
+            st.uploaded_bytes,
+        );
+
+        if newly_finished
+            && pause_on_complete
+            && !matches!(st.state, TorrentStatsState::Paused)
+        {
+            let _ = api.api_torrent_action_pause(TorrentIdOrHash::Id(id)).await;
+        }
+    }
+}
+
+/// 从磁力链接优先提取可读名称 (`dn=`)，否则展示精简哈希/链接
+fn extract_pending_bt_label(raw: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(raw) {
+        if parsed.scheme().eq_ignore_ascii_case("magnet") {
+            if let Some((_, dn)) = parsed.query_pairs().find(|(k, v)| k == "dn" && !v.trim().is_empty()) {
+                return dn.trim().to_string();
+            }
+            if let Some((_, xt)) = parsed.query_pairs().find(|(k, _)| k == "xt") {
+                if let Some(hash) = xt.strip_prefix("urn:btih:") {
+                    let short = &hash[..hash.len().min(12)];
+                    return format!("磁力 {short}...");
+                }
+            }
+        }
+    }
+    if raw.chars().count() > 36 {
+        let short: String = raw.chars().take(36).collect();
+        format!("{short}...")
+    } else {
+        raw.to_string()
     }
 }
 

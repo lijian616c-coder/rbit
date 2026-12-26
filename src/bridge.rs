@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,7 +13,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use crate::engine::{AddLinkMode, EngineCommand};
-use crate::http_dl::HttpRequestHeaders;
+use crate::format::format_bytes;
+use crate::http_dl::{HttpRequestHeaders, sanitize_filename};
 
 #[derive(Clone)]
 struct BridgeState {
@@ -66,6 +68,25 @@ pub struct AddBatchRequest {
     pub http_threads: Option<usize>,
     #[serde(default)]
     pub resolve_html_image: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveTextRequest {
+    pub filename: String,
+    pub content: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub output_folder: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SaveTextResponse {
+    ok: bool,
+    filename: String,
+    saved_path: String,
+    bytes: usize,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -210,6 +231,150 @@ async fn handle_add_batch(
     )
 }
 
+fn ensure_text_extension(raw_name: &str, format: Option<&str>) -> String {
+    let ext = match format.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("md") | Some("markdown") => "md",
+        _ => "txt",
+    };
+    let clean = sanitize_filename(raw_name);
+    let trimmed = if clean.chars().count() > 120 {
+        clean.chars().take(120).collect::<String>()
+    } else {
+        clean
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".markdown") {
+        trimmed
+    } else {
+        format!("{trimmed}.{ext}")
+    }
+}
+
+fn unique_text_path(dir: &Path, filename: &str) -> PathBuf {
+    let first = dir.join(filename);
+    if !first.exists() {
+        return first;
+    }
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("extracted");
+    let ext = first.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+    for i in 1..10_000 {
+        let cand = dir.join(format!("{stem} ({i}).{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{stem}_copy.{ext}"))
+}
+
+async fn handle_save_text(
+    State(state): State<BridgeState>,
+    Json(req): Json<SaveTextRequest>,
+) -> Response {
+    if req.content.trim().is_empty() {
+        return with_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(SaveTextResponse {
+                    ok: false,
+                    filename: String::new(),
+                    saved_path: String::new(),
+                    bytes: 0,
+                    message: "提取的文本内容为空，未保存".to_string(),
+                }),
+            )
+                .into_response(),
+        );
+    }
+
+    let base_dir = req
+        .output_folder
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let dir = state
+                .download_dir
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(dir)
+        });
+
+    if let Err(e) = tokio::fs::create_dir_all(&base_dir).await {
+        return with_cors(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(SaveTextResponse {
+                    ok: false,
+                    filename: String::new(),
+                    saved_path: String::new(),
+                    bytes: 0,
+                    message: format!("创建保存目录失败: {e}"),
+                }),
+            )
+                .into_response(),
+        );
+    }
+
+    let name_seed = if req.filename.trim().is_empty() {
+        "网页正文"
+    } else {
+        req.filename.trim()
+    };
+    let final_filename = ensure_text_extension(name_seed, req.format.as_deref());
+    let target_path = unique_text_path(&base_dir, &final_filename);
+    let actual_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&final_filename)
+        .to_string();
+
+    let tmp_path = target_path.with_extension("rbit_txt_tmp");
+    let bytes = req.content.len();
+    let write_res = match tokio::fs::write(&tmp_path, req.content.as_bytes()).await {
+        Ok(_) => tokio::fs::rename(&tmp_path, &target_path).await,
+        Err(e) => Err(e),
+    };
+
+    match write_res {
+        Ok(_) => {
+            let saved_path = target_path.to_string_lossy().into_owned();
+            let _ = state.cmd_tx.send(EngineCommand::Notify {
+                is_error: false,
+                text: format!("已保存网页文字：{actual_name} ({})", format_bytes(bytes as u64)),
+            });
+            with_cors(
+                Json(SaveTextResponse {
+                    ok: true,
+                    filename: actual_name,
+                    saved_path: saved_path.clone(),
+                    bytes,
+                    message: format!("已保存到 {saved_path}"),
+                })
+                .into_response(),
+            )
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            with_cors(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(SaveTextResponse {
+                        ok: false,
+                        filename: actual_name,
+                        saved_path: String::new(),
+                        bytes: 0,
+                        message: format!("写入文件失败: {e}"),
+                    }),
+                )
+                    .into_response(),
+            )
+        }
+    }
+}
+
 /// 启动仅监听 `127.0.0.1:<port>` 的本地浏览器扩展桥接服务
 pub async fn spawn_bridge_server(
     port: u16,
@@ -232,6 +397,12 @@ pub async fn spawn_bridge_server(
         .route(
             "/api/add_batch",
             post(handle_add_batch).options(handle_options),
+        )
+        .route(
+            "/api/save_text",
+            post(handle_save_text)
+                .options(handle_options)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .fallback(|method: Method| async move {
             if method == Method::OPTIONS {
@@ -304,5 +475,55 @@ mod tests {
         assert!(matches!(cmd2, EngineCommand::AddLink { .. }));
 
         let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_bridge_save_text_endpoint_writes_utf8_and_dedups_filename() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let tmp_dir = std::env::temp_dir().join(format!("rbit_save_text_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let dl_dir = Arc::new(RwLock::new(tmp_dir.to_string_lossy().into_owned()));
+        let bound = spawn_bridge_server(0, tx, dl_dir, shut_rx).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let resp1 = client
+            .post(format!("http://{bound}/api/save_text"))
+            .json(&serde_json::json!({
+                "filename": "第一章: 起始/测试",
+                "format": "md",
+                "content": "# 第一章\n\n这是网页提取的正文内容。"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let j1: serde_json::Value = resp1.json().await.unwrap();
+        assert_eq!(j1["ok"], true);
+        assert_eq!(j1["filename"], "第一章_ 起始_测试.md");
+        let saved1 = std::fs::read_to_string(j1["saved_path"].as_str().unwrap()).unwrap();
+        assert_eq!(saved1, "# 第一章\n\n这是网页提取的正文内容。");
+
+        // 同名二次保存自动编号避免覆盖
+        let resp2 = client
+            .post(format!("http://{bound}/api/save_text"))
+            .json(&serde_json::json!({
+                "filename": "第一章: 起始/测试",
+                "format": "md",
+                "content": "第二份内容"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let j2: serde_json::Value = resp2.json().await.unwrap();
+        assert_eq!(j2["filename"], "第一章_ 起始_测试 (1).md");
+
+        let notify = rx.recv().await.unwrap();
+        assert!(matches!(notify, EngineCommand::Notify { is_error: false, .. }));
+
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -148,6 +148,16 @@ document.getElementById("scanPageBtn").addEventListener("click", async () => {
   window.close();
 });
 
+document.getElementById("extractSingleTextBtn").addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "EXTRACT_TEXT_TAB", initialTab: "single" });
+  window.close();
+});
+
+document.getElementById("extractChaptersBtn").addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "EXTRACT_TEXT_TAB", initialTab: "batch" });
+  window.close();
+});
+
 document.getElementById("saveBtn").addEventListener("click", async () => {
   const port = Math.min(65535, Math.max(1024, parseInt(portEl.value, 10) || 16800));
   const httpThreads = Math.min(32, Math.max(1, parseInt(httpThreadsEl.value, 10) || 8));

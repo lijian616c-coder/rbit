@@ -54,7 +54,7 @@ pub fn has_valid_extension(filename: &str) -> bool {
         return false;
     }
     let ext = &filename[dot + 1..];
-    ext.len() <= 6
+    ext.len() <= 8
         && ext.bytes().all(|b| b.is_ascii_alphanumeric())
         && ext.bytes().any(|b| b.is_ascii_alphabetic())
 }
@@ -401,6 +401,10 @@ mod tests {
         assert_eq!(
             ensure_filename_extension("file.1", Some("image/png")),
             "file.1.png"
+        );
+        assert_eq!(
+            ensure_filename_extension("sample.torrent", Some("application/x-bittorrent")),
+            "sample.torrent"
         );
     }
 

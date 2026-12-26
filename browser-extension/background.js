@@ -198,6 +198,25 @@ async function sendBatchToRbit(items, options = {}) {
   return await resp.json();
 }
 
+async function saveTextToRbit(payload) {
+  const settings = await getSettings();
+  const alive = await pingRbit(settings.port);
+  if (!alive || !alive.ok) {
+    return { ok: false, message: "未连接到本地 rbit，请先启动 rbit 下载器" };
+  }
+  const resp = await fetch(`http://127.0.0.1:${settings.port}/api/save_text`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: payload.filename || "网页正文",
+      format: payload.format || "txt",
+      content: payload.content || "",
+      output_folder: payload.output_folder || null
+    })
+  });
+  return await resp.json();
+}
+
 // 1. 注册右键菜单
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -220,6 +239,21 @@ function setupContextMenus() {
       id: "rbit-download-all",
       title: "用 rbit 批量下载本页所有资源 (自选扩展名)...",
       contexts: ["page", "selection", "link", "image", "video", "audio"]
+    });
+    chrome.contextMenus.create({
+      id: "rbit-extract-sep",
+      type: "separator",
+      contexts: ["page", "selection", "link"]
+    });
+    chrome.contextMenus.create({
+      id: "rbit-extract-page-text",
+      title: "用 rbit 提取本页正文（保存 TXT / Markdown / 复制）...",
+      contexts: ["page", "selection"]
+    });
+    chrome.contextMenus.create({
+      id: "rbit-extract-chapters",
+      title: "用 rbit 批量抓取目录章节并合并成一本...",
+      contexts: ["page", "link"]
     });
   });
 }
@@ -370,6 +404,88 @@ async function scanPageAndOpenBatch(tab) {
   });
 }
 
+// 抓取当前页已渲染 DOM 与有序链接，打开网页文字提取 / 多章节批量合并窗口
+async function scanPageAndOpenTextExtractor(tab, initialTab = "single") {
+  if (!tab || !tab.id || !tab.url || /^(chrome|edge|about|chrome-extension):/i.test(tab.url)) {
+    return;
+  }
+
+  let captured = null;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const selectionText = String(window.getSelection ? window.getSelection() : "").trim();
+        const links = [];
+        const seen = new Set();
+        document.querySelectorAll("a[href]").forEach((a) => {
+          const href = a.getAttribute("href");
+          if (!href) return;
+          const trimmed = href.trim();
+          if (!trimmed || /^(javascript:|mailto:|tel:|data:|blob:|#)/i.test(trimmed)) return;
+          let abs = "";
+          try {
+            const u = new URL(trimmed, document.baseURI);
+            if (u.protocol !== "http:" && u.protocol !== "https:") return;
+            u.hash = "";
+            abs = u.href;
+          } catch {
+            return;
+          }
+          if (seen.has(abs)) return;
+          seen.add(abs);
+          const txt = (a.textContent || a.title || "").replace(/\s+/g, " ").trim().slice(0, 140);
+          links.push({ url: abs, text: txt });
+        });
+
+        let html = document.documentElement ? document.documentElement.outerHTML : "";
+        if (html.length > 4 * 1024 * 1024) {
+          html = document.body ? `<html><head><title>${document.title}</title></head><body>${document.body.innerHTML.slice(0, 4 * 1024 * 1024)}</body></html>` : "";
+        }
+
+        return {
+          pageTitle: document.title || location.href,
+          pageUrl: location.href,
+          selectionText,
+          html,
+          links
+        };
+      }
+    });
+    if (results && results[0] && results[0].result) {
+      captured = results[0].result;
+    }
+  } catch (e) {
+    console.warn("采集网页正文 DOM 失败:", e);
+  }
+
+  const pageTitle = (captured && captured.pageTitle) || tab.title || tab.url;
+  const pageUrl = (captured && captured.pageUrl) || tab.url;
+
+  await chrome.storage.local.set({
+    lastTextExtract: {
+      pageTitle,
+      pageUrl,
+      selectionText: (captured && captured.selectionText) || "",
+      html: (captured && captured.html) || "",
+      capturedAt: Date.now()
+    },
+    lastChapterScan: {
+      pageTitle,
+      pageUrl,
+      links: (captured && captured.links) || [],
+      capturedAt: Date.now()
+    }
+  });
+
+  chrome.windows.create({
+    url: chrome.runtime.getURL(`text.html?tab=${initialTab}`),
+    type: "popup",
+    width: 1040,
+    height: 760
+  });
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "rbit-download-video-page") {
     const targetUrl = info.linkUrl || info.pageUrl || (tab && tab.url);
@@ -398,6 +514,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     });
   } else if (info.menuItemId === "rbit-download-all") {
     await scanPageAndOpenBatch(tab);
+  } else if (info.menuItemId === "rbit-extract-page-text") {
+    await scanPageAndOpenTextExtractor(tab, "single");
+  } else if (info.menuItemId === "rbit-extract-chapters") {
+    await scanPageAndOpenTextExtractor(tab, "batch");
   }
 });
 
@@ -567,6 +687,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       await scanPageAndOpenBatch(tab);
       sendResponse({ ok: true });
+    } else if (msg.type === "EXTRACT_TEXT_TAB") {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      await scanPageAndOpenTextExtractor(tab, msg.initialTab === "batch" ? "batch" : "single");
+      sendResponse({ ok: true });
+    } else if (msg.type === "SAVE_TEXT_TO_RBIT") {
+      const res = await saveTextToRbit(msg.payload || {});
+      sendResponse(res);
     } else if (msg.type === "SEND_SINGLE") {
       const res = await sendSingleToRbit(msg.payload);
       sendResponse(res);

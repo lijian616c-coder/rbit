@@ -272,7 +272,7 @@ sendBtn.addEventListener("click", async () => {
     type: "SEND_BATCH",
     items: selectedItems.map((it) => ({
       url: it.url,
-      mode: it.ext === "magnet" || it.ext === "torrent" ? "bt" : "http",
+      mode: it.ext === "magnet" || it.ext === "torrent" ? "bt" : "auto",
       filename:
         it.kind === "图集链接" || !it.ext || it.ext === "magnet"
           ? null

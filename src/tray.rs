@@ -18,6 +18,7 @@ pub enum TrayAction {
 
 pub struct TrayController {
     tray_icon: TrayIcon,
+    action_tx: UnboundedSender<TrayAction>,
     action_rx: UnboundedReceiver<TrayAction>,
     hwnd: Option<isize>,
     hidden_to_tray: Arc<AtomicBool>,
@@ -95,7 +96,7 @@ impl TrayController {
 
         // 右键菜单事件：全部继续/暂停直接操作后台引擎，显示/退出立即唤醒主窗口
         {
-            let tx = action_tx;
+            let tx = action_tx.clone();
             let ctx = cc.egui_ctx.clone();
             let hidden = hidden_to_tray.clone();
             let quit = force_quit.clone();
@@ -123,11 +124,29 @@ impl TrayController {
 
         Ok(Self {
             tray_icon,
+            action_tx,
             action_rx,
             hwnd,
             hidden_to_tray,
             force_quit,
             last_tooltip: initial_tooltip,
+        })
+    }
+
+    pub fn native_hwnd(&self) -> Option<isize> {
+        self.hwnd
+    }
+
+    /// 供单实例唤醒监听器调用：与单击托盘图标完全一致地从托盘恢复并置顶主窗口
+    pub fn activation_callback(&self, ctx: egui::Context) -> Arc<dyn Fn() + Send + Sync> {
+        let tx = self.action_tx.clone();
+        let hidden = self.hidden_to_tray.clone();
+        let hwnd = self.hwnd;
+        Arc::new(move || {
+            hidden.store(false, Ordering::SeqCst);
+            restore_native_window(hwnd);
+            let _ = tx.send(TrayAction::ShowWindow);
+            ctx.request_repaint();
         })
     }
 
@@ -168,7 +187,7 @@ impl TrayController {
     }
 }
 
-fn extract_native_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+pub fn extract_native_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     #[cfg(target_os = "windows")]
     {
         if let Ok(wh) = cc.window_handle()
@@ -182,7 +201,7 @@ fn extract_native_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     None
 }
 
-fn restore_native_window(hwnd: Option<isize>) {
+pub fn restore_native_window(hwnd: Option<isize>) {
     #[cfg(target_os = "windows")]
     if let Some(raw) = hwnd {
         use windows_sys::Win32::Foundation::HWND;

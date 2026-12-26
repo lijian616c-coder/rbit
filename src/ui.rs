@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::config::{AppConfig, default_tracker_list_urls, extreme_tracker_list_urls};
@@ -15,6 +15,8 @@ use crate::http_dl::{HttpRequestHeaders, HttpTaskSnapshot};
 use crate::trackers::parse_tracker_lines;
 use crate::tray::{TrayAction, TrayController};
 use crate::video_dl::VideoTaskSnapshot;
+
+mod torrent_search;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {
@@ -100,6 +102,7 @@ pub struct RbitApp {
     filter: CategoryFilter,
     protocol_filter: ProtocolFilter,
     search_query: String,
+    torrent_search: torrent_search::SearchWindow,
     selected_task: Option<TaskKey>,
     bt_detail_tab: BtDetailTab,
     http_detail_tab: HttpDetailTab,
@@ -142,12 +145,34 @@ impl RbitApp {
             }
         };
 
+        // 注册单实例本地唤醒监听：再次双击桌面快捷方式 / rbit.exe 时直接呼出托盘中的本窗口
+        if let Some(t) = &tray {
+            crate::single_instance::start_activation_listener(
+                t.native_hwnd(),
+                t.activation_callback(cc.egui_ctx.clone()),
+            );
+        } else {
+            let hwnd = crate::tray::extract_native_hwnd(cc);
+            let ctx_cb = cc.egui_ctx.clone();
+            crate::single_instance::start_activation_listener(
+                hwnd,
+                std::sync::Arc::new(move || {
+                    crate::tray::restore_native_window(hwnd);
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx_cb.request_repaint();
+                }),
+            );
+        }
+
         Self {
             config,
             engine,
             filter: CategoryFilter::All,
             protocol_filter: ProtocolFilter::All,
             search_query: String::new(),
+            torrent_search: Default::default(),
             selected_task: None,
             bt_detail_tab: BtDetailTab::General,
             http_detail_tab: HttpDetailTab::Segments,
@@ -324,6 +349,7 @@ impl RbitApp {
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         // 弹窗打开或正在文本框输入时不触发主列表快捷键
         if self.add_dialog.open
+            || self.torrent_search.open
             || self.settings_dialog.open
             || self.wechat_dialog_open
             || self.exit_confirm_open
@@ -440,16 +466,26 @@ impl RbitApp {
             .collect()
     }
 
-    fn render_toolbar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot, pal: &ThemePalette) {
         let selected_row = self
             .selected_task
             .and_then(|key| snap.tasks.iter().find(|t| t.key == key));
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            let primary_btn = egui::Button::new(
+                RichText::new("+ 添加任务")
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(pal.primary_btn_bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(92.0, 29.0));
 
             if ui
-                .button(RichText::new("+ 添加任务 (磁力/HTTP/视频)").strong())
+                .add(primary_btn)
                 .on_hover_text("粘贴 B站/抖音/YouTube 视频链接、HTTP 直链、magnet:? 磁力链或种子 URL")
                 .clicked()
             {
@@ -460,7 +496,11 @@ impl RbitApp {
             }
 
             if ui
-                .button("打开 .torrent")
+                .add(
+                    egui::Button::new("打开种子")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
                 .on_hover_text("从本地选择一个或多个 .torrent 种子文件（也支持直接拖拽进窗口）")
                 .clicked()
             {
@@ -471,21 +511,38 @@ impl RbitApp {
 
             let has_sel = selected_row.is_some();
             if ui
-                .add_enabled(has_sel, egui::Button::new("继续"))
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new("继续")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
                 .clicked()
                 && let Some(row) = selected_row
             {
                 self.engine.send(EngineCommand::Resume(row.key));
             }
             if ui
-                .add_enabled(has_sel, egui::Button::new("暂停"))
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new("暂停")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
                 .clicked()
                 && let Some(row) = selected_row
             {
                 self.engine.send(EngineCommand::Pause(row.key));
             }
             if ui
-                .add_enabled(has_sel, egui::Button::new("删除"))
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(
+                        RichText::new("删除").color(if has_sel { pal.red } else { pal.text_muted }),
+                    )
+                    .min_size(Vec2::new(0.0, 29.0))
+                    .corner_radius(CornerRadius::same(7)),
+                )
                 .on_hover_text("快捷键：按 Delete 直接从列表移除（保留本地文件）；Shift+Delete 确认删除本地文件")
                 .clicked()
                 && let Some(row) = selected_row
@@ -499,22 +556,41 @@ impl RbitApp {
 
             ui.separator();
 
-            if ui.button("全部继续").clicked() {
+            if ui
+                .add(
+                    egui::Button::new("全部继续")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
+            {
                 self.engine.send(EngineCommand::ResumeAll);
             }
-            if ui.button("全部暂停").clicked() {
+            if ui
+                .add(
+                    egui::Button::new("全部暂停")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
+            {
                 self.engine.send(EngineCommand::PauseAll);
             }
 
             ui.separator();
 
             let sync_label = if snap.trackers.syncing {
-                "Tracker 同步中..."
+                "同步中..."
             } else {
-                "更新公共 Tracker"
+                "刷新源"
             };
             if ui
-                .add_enabled(!snap.trackers.syncing, egui::Button::new(sync_label))
+                .add_enabled(
+                    !snap.trackers.syncing,
+                    egui::Button::new(sync_label)
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
                 .on_hover_text(&snap.trackers.last_status)
                 .clicked()
             {
@@ -522,54 +598,94 @@ impl RbitApp {
             }
 
             if ui
-                .button("下载目录")
+                .add(
+                    egui::Button::new("下载目录")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
                 .on_hover_text(format!("打开 {}", self.config.download_dir.display()))
                 .clicked()
             {
                 open_folder_in_os(&self.config.download_dir);
             }
 
-            let wx_btn_text = if snap.wechat.running {
-                RichText::new("● 微信视频号嗅探中")
-                    .strong()
-                    .color(Color32::from_rgb(75, 225, 145))
+            let wx_btn = if snap.wechat.running {
+                egui::Button::new(
+                    RichText::new("● 视频号嗅探中")
+                        .strong()
+                        .color(pal.green),
+                )
+                .fill(pal.green_pill_bg)
+                .stroke(Stroke::new(1.0, pal.green))
+                .min_size(Vec2::new(0.0, 29.0))
+                .corner_radius(CornerRadius::same(7))
             } else {
-                RichText::new("微信视频号")
+                egui::Button::new("视频号")
+                    .min_size(Vec2::new(0.0, 29.0))
+                    .corner_radius(CornerRadius::same(7))
             };
             if ui
-                .button(wx_btn_text)
+                .add(wx_btn)
                 .on_hover_text("打开微信视频号按需嗅探与解密下载面板（自动备份并串联原系统代理）")
                 .clicked()
             {
                 self.wechat_dialog_open = !self.wechat_dialog_open;
             }
 
-            if ui.button("设置").clicked() {
+            if ui
+                .add(
+                    egui::Button::new("设置")
+                        .min_size(Vec2::new(0.0, 29.0))
+                        .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
+            {
                 self.open_settings_dialog();
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let theme_btn = if self.config.dark_mode {
-                    "浅色"
+                    "浅色模式"
                 } else {
-                    "深色"
+                    "深色模式"
                 };
-                if ui.button(theme_btn).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(theme_btn)
+                            .min_size(Vec2::new(70.0, 29.0))
+                            .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
                     self.config.dark_mode = !self.config.dark_mode;
                     apply_theme(ui.ctx(), self.config.dark_mode);
                     let _ = self.config.save();
                 }
 
+                if !self.search_query.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("×").strong().color(pal.text_muted))
+                                .min_size(Vec2::new(26.0, 28.0))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("清空搜索")
+                        .clicked()
+                {
+                    self.search_query.clear();
+                }
+
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
-                        .desired_width(170.0)
-                        .hint_text("搜索名称/链接/Hash..."),
+                        .desired_width(175.0)
+                        .margin(Margin::symmetric(10, 5))
+                        .hint_text("搜索名称 / 链接 / Hash..."),
                 );
             });
         });
     }
 
-    fn render_sidebar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot, pal: &ThemePalette) {
         let total = snap.tasks.len();
         let downloading = snap
             .tasks
@@ -616,85 +732,199 @@ impl RbitApp {
             .filter(|t| t.protocol == TaskProtocol::Video)
             .count();
 
-        ui.add_space(4.0);
-        ui.label(RichText::new("任务状态").strong());
-        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("rbit_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("任务状态")
+                        .small()
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
 
-        let items = [
-            (CategoryFilter::All, format!("全部 ({total})")),
-            (CategoryFilter::Downloading, format!("正在下载 ({downloading})")),
-            (CategoryFilter::Completed, format!("已完成 ({completed})")),
-            (CategoryFilter::Seeding, format!("做种中 ({seeding})")),
-            (CategoryFilter::Paused, format!("已暂停 ({paused})")),
-            (CategoryFilter::Errored, format!("出错 ({errored})")),
-        ];
+                let status_items = [
+                    (CategoryFilter::All, pal.text_muted, "全部任务", total, false),
+                    (CategoryFilter::Downloading, pal.blue, "正在下载", downloading, downloading > 0),
+                    (CategoryFilter::Completed, pal.green, "已完成", completed, false),
+                    (CategoryFilter::Seeding, pal.teal, "做种中", seeding, false),
+                    (CategoryFilter::Paused, pal.text_muted, "已暂停", paused, false),
+                    (CategoryFilter::Errored, pal.red, "出错", errored, errored > 0),
+                ];
 
-        for (cat, label) in items {
-            if ui.selectable_label(self.filter == cat, label).clicked() {
-                self.filter = cat;
-            }
-        }
+                for (cat, dot, label, count, emphasize) in status_items {
+                    if render_nav_row(
+                        ui,
+                        pal,
+                        self.filter == cat,
+                        dot,
+                        label,
+                        count,
+                        emphasize,
+                    ) {
+                        self.filter = cat;
+                    }
+                    ui.add_space(2.0);
+                }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
 
-        ui.label(RichText::new("协议筛选").strong());
-        ui.add_space(4.0);
-        for (pf, label) in [
-            (ProtocolFilter::All, format!("全部协议 ({total})")),
-            (ProtocolFilter::BtOnly, format!("BT / 磁力 ({bt_count})")),
-            (ProtocolFilter::HttpOnly, format!("HTTP 直链 ({http_count})")),
-            (ProtocolFilter::VideoOnly, format!("视频站点 ({video_count})")),
-        ] {
-            if ui
-                .selectable_label(self.protocol_filter == pf, label)
-                .clicked()
-            {
-                self.protocol_filter = pf;
-            }
-        }
+                ui.label(
+                    RichText::new("协议筛选")
+                        .small()
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                for (pf, dot, label, count) in [
+                    (ProtocolFilter::All, pal.text_muted, "全部协议", total),
+                    (ProtocolFilter::BtOnly, pal.blue, "BT / 磁力", bt_count),
+                    (ProtocolFilter::HttpOnly, pal.teal, "HTTP 直链", http_count),
+                    (ProtocolFilter::VideoOnly, pal.orange, "视频站点", video_count),
+                ] {
+                    if render_nav_row(ui, pal, self.protocol_filter == pf, dot, label, count, false)
+                    {
+                        self.protocol_filter = pf;
+                    }
+                    ui.add_space(2.0);
+                }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
 
-        ui.label(RichText::new("公共 Tracker").strong());
-        ui.add_space(3.0);
-        ui.label(format!("当前生效：{} 条", snap.trackers.active_count));
-        ui.label(RichText::new(&snap.trackers.last_status).small().weak());
+                // Tracker 与搜种信息卡片
+                egui::Frame::NONE
+                    .fill(pal.surface_card)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("公共 Tracker")
+                                    .small()
+                                    .strong()
+                                    .color(pal.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} 条", snap.trackers.active_count))
+                                        .strong()
+                                        .color(pal.blue),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&snap.trackers.last_status)
+                                .small()
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::Button::new(RichText::new("种子搜索").strong())
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_text("搜索公开种子索引，或按磁力链接查询公共 Tracker")
+                            .clicked()
+                        {
+                            self.torrent_search.open = true;
+                        }
 
-        if AppConfig::is_portable() {
-            ui.add_space(8.0);
-            ui.colored_label(
-                Color32::from_rgb(80, 200, 120),
-                RichText::new("● 绿色便携模式").small(),
-            )
-            .on_hover_text("配置、会话与断点均保存在程序所在目录的 data 文件夹内，不污染系统盘");
-        }
+                        if AppConfig::is_portable() {
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                pal.green,
+                                RichText::new("● 绿色便携模式").small().strong(),
+                            )
+                            .on_hover_text(
+                                "配置、会话与断点均保存在程序所在目录的 data 文件夹内，不污染系统盘",
+                            );
+                        }
+                    });
 
-        if !snap.pending_adds.is_empty() {
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("正在解析磁力元数据")
-                    .strong()
-                    .color(Color32::from_rgb(90, 175, 255)),
-            );
-            for pending in &snap.pending_adds {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(&pending.label).small());
-                });
-            }
-        }
+                if !snap.pending_adds.is_empty() {
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(pal.surface_card)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "解析磁力 ({})",
+                                        snap.pending_adds.len()
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(pal.blue),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(RichText::new("全部取消").color(pal.red))
+                                        .on_hover_text("取消全部正在解析元数据的磁力链接")
+                                        .clicked()
+                                    {
+                                        self.engine.send(EngineCommand::CancelAllPendingAdds);
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            for pending in &snap.pending_adds {
+                                let elapsed = pending.started_at.elapsed().as_secs();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.spinner();
+                                    if ui
+                                        .small_button(
+                                            RichText::new("×").strong().color(pal.red),
+                                        )
+                                        .on_hover_text("取消解析该磁力链接")
+                                        .clicked()
+                                    {
+                                        self.engine
+                                            .send(EngineCommand::CancelPendingAdd(pending.id));
+                                    }
+                                    let time_color = if elapsed >= 30 {
+                                        pal.amber
+                                    } else {
+                                        pal.text_muted
+                                    };
+                                    ui.colored_label(
+                                        time_color,
+                                        RichText::new(format!("{elapsed}s")).small(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&pending.label).small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\n已等待 {} 秒（磁力链接需连到至少 1 个在线做种节点才能获取文件清单；若长时间无响应说明当前无人做种或为死种，可点击左侧 × 取消）",
+                                        pending.full_url, elapsed
+                                    ));
+                                });
+                                ui.add_space(3.0);
+                            }
+                        });
+                }
+            });
     }
 
-    fn render_task_table(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    fn render_task_table(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot, pal: &ThemePalette) {
         if let Some(err) = &snap.init_error {
             ui.centered_and_justified(|ui| {
-                ui.colored_label(Color32::LIGHT_RED, err);
+                ui.colored_label(pal.red, err);
             });
             return;
         }
@@ -713,15 +943,53 @@ impl RbitApp {
         if rows.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(RichText::new("暂无下载任务").size(18.0).weak());
+                    ui.add_space(56.0);
+                    ui.label(
+                        RichText::new("暂无下载任务")
+                            .size(20.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "点击左上角「+ 添加链接 (磁力/HTTP)」粘贴直链或磁力，或直接拖拽 .torrent 文件到此窗口",
+                            "点击下方按钮粘贴磁力链 / HTTP 直链 / 视频链接，或直接拖拽 .torrent 文件到此窗口",
                         )
-                        .weak(),
+                        .color(pal.text_muted),
                     );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 220.0).max(0.0) * 0.5);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("＋ 添加任务")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.primary_btn_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(108.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.add_dialog.http_threads = self.config.http_threads;
+                            self.add_dialog.resolve_html_image = self.config.resolve_html_image;
+                            self.add_dialog.video_quality = self.config.video_quality.clone();
+                            self.add_dialog.open = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("打开 .torrent")
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(104.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.pick_and_add_torrent_files();
+                        }
+                    });
                 });
             });
             return;
@@ -757,17 +1025,17 @@ impl RbitApp {
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(48.0))
-            .column(Column::initial(260.0).at_least(140.0))
-            .column(Column::initial(85.0).at_least(65.0))
-            .column(Column::initial(130.0).at_least(95.0))
-            .column(Column::initial(75.0).at_least(60.0))
-            .column(Column::initial(95.0).at_least(75.0))
-            .column(Column::initial(90.0).at_least(70.0))
-            .column(Column::initial(85.0).at_least(65.0))
-            .column(Column::initial(78.0).at_least(60.0))
-            .column(Column::remainder().at_least(50.0))
-            .header(24.0, |mut header| {
+            .column(Column::exact(60.0))
+            .column(Column::initial(340.0).at_least(180.0))
+            .column(Column::initial(92.0).at_least(72.0))
+            .column(Column::initial(152.0).at_least(110.0))
+            .column(Column::initial(80.0).at_least(66.0))
+            .column(Column::initial(104.0).at_least(80.0))
+            .column(Column::initial(96.0).at_least(74.0))
+            .column(Column::initial(108.0).at_least(76.0))
+            .column(Column::initial(84.0).at_least(64.0))
+            .column(Column::remainder().at_least(56.0))
+            .header(32.0, |mut header| {
                 for title in [
                     "协议",
                     "名称",
@@ -776,12 +1044,17 @@ impl RbitApp {
                     "状态",
                     "下载速度",
                     "上传速度",
-                    "节点/线程",
+                    "节点 / 线程",
                     "剩余时间",
                     "分享率",
                 ] {
                     header.col(|ui| {
-                        ui.strong(title);
+                        ui.label(
+                            RichText::new(title)
+                                .small()
+                                .strong()
+                                .color(pal.text_muted),
+                        );
                     });
                 }
             })
@@ -792,40 +1065,39 @@ impl RbitApp {
                     let active_speed_bps: u64 =
                         active_rows.iter().map(|r| r.download_speed_bps).sum();
                     let active_expanded = self.active_group_expanded;
-                    body.row(28.0, |mut row| {
+                    body.row(34.0, |mut row| {
                         row.col(|ui| {
-                            let arrow = if active_expanded { "▼" } else { "▶" };
-                            ui.colored_label(
-                                Color32::from_rgb(80, 175, 255),
-                                RichText::new(arrow).strong(),
-                            );
+                            render_group_chevron(ui, active_expanded, pal.blue);
                         });
                         row.col(|ui| {
-                            let hint = if active_expanded { "点击折叠" } else { "点击展开" };
+                            let hint = if active_expanded { "点击折叠 · 右键批量管理" } else { "点击展开 · 右键批量管理" };
                             ui.horizontal(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(80, 175, 255),
+                                    pal.blue,
                                     RichText::new(format!("正在下载 ({})", active_rows.len()))
                                         .strong(),
                                 );
-                                ui.label(RichText::new(format!("· {hint}")).small().weak());
+                                ui.label(RichText::new(hint).small().color(pal.text_muted));
                             });
                         });
                         row.col(|ui| {
                             if active_total_bytes > 0 {
-                                ui.label(RichText::new(format_bytes(active_total_bytes)).weak());
+                                ui.label(
+                                    RichText::new(format_bytes(active_total_bytes))
+                                        .color(pal.text_muted),
+                                );
                             } else {
-                                ui.label(RichText::new("-").weak());
+                                ui.label(RichText::new("-").color(pal.text_muted));
                             }
                         });
                         row.col(|ui| {
                             if active_rows.is_empty() {
-                                ui.label(RichText::new("暂无进行中任务").small().weak());
+                                ui.label(RichText::new("暂无进行中任务").small().color(pal.text_muted));
                             } else {
                                 ui.label(
                                     RichText::new(format!("{} 项未完成", active_rows.len()))
                                         .small()
-                                        .weak(),
+                                        .color(pal.text_muted),
                                 );
                             }
                         });
@@ -837,21 +1109,21 @@ impl RbitApp {
                             } else {
                                 "已折叠"
                             };
-                            ui.label(RichText::new(st).small().weak());
+                            ui.label(RichText::new(st).small().color(pal.text_muted));
                         });
                         row.col(|ui| {
                             if active_speed_bps > 0 {
                                 ui.colored_label(
-                                    Color32::from_rgb(80, 200, 120),
+                                    pal.green,
                                     RichText::new(format_speed(active_speed_bps)).strong(),
                                 );
                             } else {
-                                ui.label(RichText::new("-").weak());
+                                ui.label(RichText::new("-").color(pal.text_muted));
                             }
                         });
                         for _ in 0..4 {
                             row.col(|ui| {
-                                ui.label(RichText::new("-").weak());
+                                ui.label(RichText::new("-").color(pal.text_muted));
                             });
                         }
                         let resp = row
@@ -889,7 +1161,7 @@ impl RbitApp {
                                             "删除所有（正在下载 · {} 项）...",
                                             active_rows.len()
                                         ))
-                                        .color(Color32::LIGHT_RED),
+                                        .color(pal.red),
                                     )
                                     .clicked()
                                 {
@@ -911,6 +1183,7 @@ impl RbitApp {
                                 self.selected_task,
                                 &mut next_selected,
                                 &mut ctx_action,
+                                pal,
                             );
                         }
                     }
@@ -919,50 +1192,49 @@ impl RbitApp {
                     let completed_total_bytes: u64 =
                         completed_rows.iter().map(|r| r.total_bytes).sum();
                     let completed_expanded = self.completed_group_expanded;
-                    body.row(28.0, |mut row| {
+                    body.row(34.0, |mut row| {
                         row.col(|ui| {
-                            let arrow = if completed_expanded { "▼" } else { "▶" };
-                            ui.colored_label(
-                                Color32::from_rgb(80, 200, 120),
-                                RichText::new(arrow).strong(),
-                            );
+                            render_group_chevron(ui, completed_expanded, pal.green);
                         });
                         row.col(|ui| {
-                            let hint = if completed_expanded { "点击折叠" } else { "点击展开" };
+                            let hint = if completed_expanded { "点击折叠 · 右键可清空" } else { "点击展开 · 右键可清空" };
                             ui.horizontal(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(80, 200, 120),
+                                    pal.green,
                                     RichText::new(format!("已完成 ({})", completed_rows.len()))
                                         .strong(),
                                 );
-                                ui.label(RichText::new(format!("· {hint}")).small().weak());
+                                ui.label(RichText::new(hint).small().color(pal.text_muted));
                             });
                         });
                         row.col(|ui| {
                             if completed_total_bytes > 0 {
-                                ui.label(RichText::new(format_bytes(completed_total_bytes)).weak());
+                                ui.label(
+                                    RichText::new(format_bytes(completed_total_bytes))
+                                        .color(pal.text_muted),
+                                );
                             } else {
-                                ui.label(RichText::new("-").weak());
+                                ui.label(RichText::new("-").color(pal.text_muted));
                             }
                         });
                         row.col(|ui| {
                             if completed_rows.is_empty() {
-                                ui.label(RichText::new("暂无已完成任务").small().weak());
+                                ui.label(RichText::new("暂无已完成任务").small().color(pal.text_muted));
                             } else {
                                 ui.label(
                                     RichText::new(format!("共 {} 项已就绪", completed_rows.len()))
                                         .small()
-                                        .weak(),
+                                        .color(pal.text_muted),
                                 );
                             }
                         });
                         row.col(|ui| {
                             let st = if completed_expanded { "已展开" } else { "已折叠" };
-                            ui.label(RichText::new(st).small().weak());
+                            ui.label(RichText::new(st).small().color(pal.text_muted));
                         });
                         for _ in 0..5 {
                             row.col(|ui| {
-                                ui.label(RichText::new("-").weak());
+                                ui.label(RichText::new("-").color(pal.text_muted));
                             });
                         }
                         let resp = row
@@ -989,7 +1261,7 @@ impl RbitApp {
                                             "删除所有（已完成 · {} 项）...",
                                             completed_rows.len()
                                         ))
-                                        .color(Color32::LIGHT_RED),
+                                        .color(pal.red),
                                     )
                                     .clicked()
                                 {
@@ -1011,6 +1283,7 @@ impl RbitApp {
                                 self.selected_task,
                                 &mut next_selected,
                                 &mut ctx_action,
+                                pal,
                             );
                         }
                     }
@@ -1022,6 +1295,7 @@ impl RbitApp {
                             self.selected_task,
                             &mut next_selected,
                             &mut ctx_action,
+                            pal,
                         );
                     }
                 }
@@ -1104,6 +1378,36 @@ impl RbitApp {
                 };
                 self.render_bt_detail(ui, snap, row, detail);
             }
+            TaskKey::BtArchived(_) => {
+                ui.vertical(|ui| {
+                    ui.strong("已完成 BT 任务（已自动归档）");
+                    ui.add_space(6.0);
+                    ui.label(format!("任务名称：{}", row.name));
+                    ui.label(format!("InfoHash：{}", row.source_id));
+                    ui.label(format!("原保存目录：{}", row.output_folder));
+                    ui.label(format!("大小：{}", format_bytes(row.total_bytes)));
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        Color32::from_rgb(80, 200, 120),
+                        "说明：该任务已下载完成，因原压缩包/文件被移动或解压删除，rbit 已自动归档以防止重启后重新下载。",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("打开原保存目录").clicked() {
+                            open_folder_in_os(Path::new(&row.output_folder));
+                        }
+                        if ui.button("复制磁力链接").clicked() {
+                            let magnet = format!(
+                                "magnet:?xt=urn:btih:{}&dn={}",
+                                row.source_id,
+                                url::form_urlencoded::byte_serialize(row.name.as_bytes())
+                                    .collect::<String>()
+                            );
+                            ui.ctx().copy_text(magnet);
+                        }
+                    });
+                });
+            }
             TaskKey::Http(http_id) => {
                 let detail = match &snap.selected_detail {
                     Some(SelectedDetailView::Http(d)) if d.id == http_id => Some(d),
@@ -1135,7 +1439,7 @@ impl RbitApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("video_detail_grid")
                 .num_columns(2)
-                .spacing([14.0, 5.0])
+                .spacing([18.0, 8.0])
                 .show(ui, |ui| {
                     ui.strong("视频标题：");
                     ui.label(&detail.title);
@@ -1217,7 +1521,7 @@ impl RbitApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new("http_general_detail_grid")
                         .num_columns(2)
-                        .spacing([14.0, 6.0])
+                        .spacing([18.0, 8.0])
                         .show(ui, |ui| {
                             ui.strong("文件名：");
                             ui.label(&detail.filename);
@@ -1337,9 +1641,10 @@ impl RbitApp {
                             };
                             ui.add(
                                 egui::ProgressBar::new(frac)
-                                    .text(text)
-                                    .desired_width(340.0)
-                                    .desired_height(15.0),
+                                    .text(RichText::new(text).small())
+                                    .corner_radius(CornerRadius::same(6))
+                                    .desired_width(360.0)
+                                    .desired_height(18.0),
                             );
                             if seg.total > 0 {
                                 ui.label(
@@ -1379,7 +1684,7 @@ impl RbitApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new("general_detail_grid")
                         .num_columns(2)
-                        .spacing([14.0, 6.0])
+                        .spacing([18.0, 8.0])
                         .show(ui, |ui| {
                             ui.strong("任务名称：");
                             ui.label(&row.name);
@@ -1463,7 +1768,7 @@ impl RbitApp {
                     .column(Column::initial(95.0))
                     .column(Column::initial(75.0))
                     .column(Column::remainder())
-                    .header(22.0, |mut h| {
+                    .header(28.0, |mut h| {
                         for title in [
                             "IP:端口",
                             "客户端",
@@ -1481,7 +1786,7 @@ impl RbitApp {
                     })
                     .body(|mut body| {
                         for p in &detail.peers {
-                            body.row(22.0, |mut r| {
+                            body.row(28.0, |mut r| {
                                 r.col(|ui| {
                                     ui.monospace(&p.addr);
                                 });
@@ -1611,7 +1916,7 @@ impl RbitApp {
             .column(Column::initial(420.0).at_least(160.0))
             .column(Column::initial(95.0))
             .column(Column::remainder())
-            .header(22.0, |mut h| {
+            .header(28.0, |mut h| {
                 h.col(|ui| {
                     ui.strong("下载");
                 });
@@ -1627,7 +1932,7 @@ impl RbitApp {
             })
             .body(|mut body| {
                 for f in &detail.files {
-                    body.row(22.0, |mut r| {
+                    body.row(28.0, |mut r| {
                         r.col(|ui| {
                             let mut checked = selected_set.contains(&f.index);
                             if ui.checkbox(&mut checked, "").changed() {
@@ -1653,8 +1958,9 @@ impl RbitApp {
                             };
                             ui.add(
                                 egui::ProgressBar::new(frac)
-                                    .text(format!("{:.1}%", frac * 100.0))
-                                    .desired_height(15.0),
+                                    .text(RichText::new(format!("{:.1}%", frac * 100.0)).small())
+                                    .corner_radius(CornerRadius::same(6))
+                                    .desired_height(17.0),
                             );
                         });
                     });
@@ -1671,30 +1977,42 @@ impl RbitApp {
         }
     }
 
-    fn render_status_bar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    fn render_status_bar(&mut self, ui: &mut egui::Ui, snap: &EngineSnapshot, pal: &ThemePalette) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
             let dht_text = match snap.global.dht_nodes {
                 Some(n) => format!("DHT: {n} 节点"),
                 None => "DHT: 已关闭".to_string(),
             };
-            ui.label(dht_text);
+            ui.label(RichText::new(dht_text).small().color(pal.text_muted));
             ui.separator();
-            ui.label(format!("监听: {}", snap.global.listen_addr))
-                .on_hover_text(format!(
-                    "会话已运行：{}",
-                    format_eta(Some(snap.global.uptime_seconds))
-                ));
-            ui.separator();
-            ui.label(format!(
-                "BT连接: TCP {} / uTP {} (做种 {})",
-                snap.global.live_tcp, snap.global.live_utp, snap.global.live_seeders
+            ui.label(
+                RichText::new(format!("监听: {}", snap.global.listen_addr))
+                    .small()
+                    .color(pal.text_muted),
+            )
+            .on_hover_text(format!(
+                "会话已运行：{}",
+                format_eta(Some(snap.global.uptime_seconds))
             ));
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "BT: TCP {} / uTP {} (做种 {})",
+                    snap.global.live_tcp, snap.global.live_utp, snap.global.live_seeders
+                ))
+                .small()
+                .color(pal.text_muted),
+            );
             if let Some(bridge) = &snap.global.bridge_addr {
                 ui.separator();
                 if ui
                     .small_button(
-                        RichText::new(format!("浏览器桥接: {bridge}"))
-                            .color(Color32::from_rgb(65, 205, 170)),
+                        RichText::new(format!("● 桥接 {bridge}"))
+                            .small()
+                            .strong()
+                            .color(pal.teal),
                     )
                     .on_hover_text("已就绪！点击打开浏览器扩展文件夹，可在 Chrome/Edge 扩展页「加载已解压的扩展程序」")
                     .clicked()
@@ -1709,22 +2027,22 @@ impl RbitApp {
             ) {
                 (true, true) => (
                     "视频引擎: 就绪",
-                    Color32::from_rgb(245, 155, 85),
+                    pal.orange,
                     "yt-dlp + ffmpeg 已就绪，支持 B站 / 抖音 / YouTube / m3u8 等 1000+ 站点",
                 ),
                 (true, false) => (
                     "视频引擎: 缺 ffmpeg",
-                    Color32::from_rgb(230, 190, 75),
+                    pal.amber,
                     "已检测到 yt-dlp，建议放入 ffmpeg.exe 到 tools 目录以支持 1080P/4K 音视频合并",
                 ),
                 _ => (
                     "视频引擎: 未安装",
-                    Color32::GRAY,
+                    pal.text_muted,
                     "点击打开设置一键下载 yt-dlp 视频引擎",
                 ),
             };
             if ui
-                .small_button(RichText::new(vid_label).color(vid_color))
+                .small_button(RichText::new(vid_label).small().color(vid_color))
                 .on_hover_text(vid_tip)
                 .clicked()
             {
@@ -1734,8 +2052,10 @@ impl RbitApp {
                 ui.separator();
                 if ui
                     .small_button(
-                        RichText::new(format!("● 视频号代理: {}", snap.wechat.proxy_addr))
-                            .color(Color32::from_rgb(75, 225, 145)),
+                        RichText::new(format!("● 视频号代理 {}", snap.wechat.proxy_addr))
+                            .small()
+                            .strong()
+                            .color(pal.green),
                     )
                     .on_hover_text("微信视频号嗅探运行中（关闭 rbit 会自动还原原系统代理），点击管理")
                     .clicked()
@@ -1746,21 +2066,25 @@ impl RbitApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.colored_label(
-                    Color32::from_rgb(95, 175, 255),
-                    format!(
+                    pal.blue,
+                    RichText::new(format!(
                         "↑ {} ({})",
                         format_speed(snap.global.upload_speed_bps),
                         format_bytes(snap.global.uploaded_bytes)
-                    ),
+                    ))
+                    .small()
+                    .strong(),
                 );
                 ui.separator();
                 ui.colored_label(
-                    Color32::from_rgb(80, 200, 120),
-                    format!(
+                    pal.green,
+                    RichText::new(format!(
                         "↓ {} ({})",
                         format_speed(snap.global.download_speed_bps),
                         format_bytes(snap.global.fetched_bytes)
-                    ),
+                    ))
+                    .small()
+                    .strong(),
                 );
 
                 let lim_label = if self.config.download_limit_kib > 0
@@ -1784,7 +2108,7 @@ impl RbitApp {
                 };
 
                 ui.separator();
-                ui.menu_button(lim_label, |ui| {
+                ui.menu_button(RichText::new(lim_label).small(), |ui| {
                     if ui.button("解除所有限速").clicked() {
                         self.config.download_limit_kib = 0;
                         self.config.upload_limit_kib = 0;
@@ -1832,6 +2156,8 @@ impl RbitApp {
     }
 
     fn render_dialogs(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
+        self.torrent_search.show(ctx, &self.engine, &snap.trackers.public_trackers);
+
         // 1. 添加磁力 / HTTP 直链对话框
         if self.add_dialog.open {
             let mut open = self.add_dialog.open;
@@ -1953,38 +2279,78 @@ impl RbitApp {
             }
         }
 
-        // 2. 删除确认对话框
+        // 2. 删除确认对话框（紧凑居中模态卡片）
+        let pal = ThemePalette::for_mode(self.config.dark_mode);
         if let Some(mut dlg) = self.delete_dialog.take() {
             let mut keep_open = true;
             let mut confirmed = false;
 
-            egui::Window::new("确认移除任务")
-                .collapsible(false)
-                .resizable(false)
-                .default_width(420.0)
+            let modal = egui::Modal::new(egui::Id::unique("rbit_delete_modal"))
+                .backdrop_color(Color32::from_rgba_unmultiplied(15, 23, 42, 105))
+                .frame(modal_card_frame(&pal))
                 .show(ctx, |ui| {
-                    ui.label(format!("确定要移除任务「{}」吗？", dlg.task_name));
-                    ui.add_space(8.0);
+                    ui.set_width(340.0);
+                    ui.label(
+                        RichText::new("移除任务？")
+                            .size(17.5)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&dlg.task_name)
+                                .size(14.0)
+                                .color(pal.text_muted),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(10.0);
                     ui.checkbox(
                         &mut dlg.delete_files,
-                        RichText::new("同时永久删除硬盘上的已下载/临时文件")
-                            .color(Color32::LIGHT_RED),
+                        RichText::new("同时删除本地文件")
+                            .size(14.0)
+                            .strong()
+                            .color(pal.red),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("确认移除 (Enter)").strong()).clicked()
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("确认移除")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.red)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(84.0, 32.0)),
+                            )
+                            .clicked()
                             || ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             confirmed = true;
                             keep_open = false;
                         }
-                        if ui.button("取消 (Esc)").clicked()
-                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("取消").size(14.0))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(66.0, 32.0)),
+                            )
+                            .clicked()
                         {
                             keep_open = false;
                         }
                     });
                 });
+
+            if modal.should_close() {
+                keep_open = false;
+            }
 
             if confirmed {
                 self.engine.send(EngineCommand::Delete {
@@ -2001,33 +2367,46 @@ impl RbitApp {
             let mut keep_open = true;
             let mut confirmed = false;
 
-            egui::Window::new("确认批量移除任务")
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(440.0)
+            let modal = egui::Modal::new(egui::Id::unique("rbit_delete_batch_modal"))
+                .backdrop_color(Color32::from_rgba_unmultiplied(15, 23, 42, 105))
+                .frame(modal_card_frame(&pal))
                 .show(ctx, |ui| {
+                    ui.set_width(340.0);
                     ui.label(
-                        RichText::new(format!(
-                            "确定要删除「{}」中的全部 {} 个任务吗？",
-                            dlg.group_title,
-                            dlg.keys.len()
-                        ))
-                        .strong(),
+                        RichText::new(format!("清空「{}」全部任务？", dlg.group_title))
+                            .size(17.5)
+                            .strong()
+                            .color(pal.text_primary),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("共 {} 个任务将被移除", dlg.keys.len()))
+                            .size(14.5)
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(10.0);
                     ui.checkbox(
                         &mut dlg.delete_files,
-                        RichText::new("同时永久删除硬盘上的已下载 / 未完成临时文件")
-                            .color(Color32::LIGHT_RED),
+                        RichText::new("同时删除本地文件与临时文件")
+                            .size(14.0)
+                            .strong()
+                            .color(pal.red),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
-                            .button(
-                                RichText::new("确认删除全部 (Enter)")
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 115, 115)),
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("确认清空")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.red)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(84.0, 32.0)),
                             )
                             .clicked()
                             || ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
@@ -2035,13 +2414,22 @@ impl RbitApp {
                             confirmed = true;
                             keep_open = false;
                         }
-                        if ui.button("取消 (Esc)").clicked()
-                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("取消").size(14.0))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(66.0, 32.0)),
+                            )
+                            .clicked()
                         {
                             keep_open = false;
                         }
                     });
                 });
+
+            if modal.should_close() {
+                keep_open = false;
+            }
 
             if confirmed {
                 self.engine.send(EngineCommand::DeleteBatch {
@@ -2130,6 +2518,11 @@ impl RbitApp {
                                     "仅 IPv4（不推荐）",
                                 );
                             });
+
+                            ui.checkbox(
+                                &mut self.settings_dialog.draft.bt_pause_on_complete,
+                                "BT 下载完成后自动暂停做种（方便直接解压/移动/删除文件，不占用文件句柄）",
+                            );
 
                             ui.add_space(6.0);
                             ui.checkbox(
@@ -2487,7 +2880,7 @@ impl RbitApp {
             self.wechat_dialog_open = open;
         }
 
-        // 5. 点击关闭按钮 (X) 退出确认对话框
+        // 5. 点击关闭按钮 (X) 退出确认对话框（紧凑现代卡片）
         if self.exit_confirm_open {
             let active_cnt = snap
                 .tasks
@@ -2508,69 +2901,98 @@ impl RbitApp {
             let mut do_quit = false;
             let mut do_cancel = false;
 
-            egui::Window::new("退出提示")
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(430.0)
+            let modal = egui::Modal::new(egui::Id::unique("rbit_exit_modal"))
+                .backdrop_color(Color32::from_rgba_unmultiplied(15, 23, 42, 105))
+                .frame(modal_card_frame(&pal))
                 .show(ctx, |ui| {
+                    ui.set_width(310.0);
+                    ui.label(
+                        RichText::new("退出 rbit？")
+                            .size(18.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(8.0);
+
                     if active_cnt > 0 {
-                        ui.colored_label(
-                            Color32::from_rgb(245, 190, 75),
-                            RichText::new(format!(
-                                "当前仍有 {active_cnt} 个任务正在下载/处理中，确定要退出 rbit 吗？"
-                            ))
-                            .strong(),
+                        ui.label(
+                            RichText::new(format!("仍有 {active_cnt} 个任务正在下载"))
+                                .size(15.0)
+                                .strong()
+                                .color(pal.amber),
                         );
                     } else {
-                        ui.label(RichText::new("确定要退出 rbit 下载器吗？").strong());
+                        ui.label(
+                            RichText::new("可缩小到托盘继续在后台运行")
+                                .size(14.5)
+                                .color(pal.text_muted),
+                        );
                     }
 
                     if wx_running {
                         ui.add_space(4.0);
-                        ui.colored_label(
-                            Color32::from_rgb(245, 165, 85),
-                            "提示：微信视频号嗅探正在运行，退出时会自动停止并恢复原系统代理。",
-                        );
-                    }
-
-                    if has_tray {
-                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new(
-                                "若选择「缩小到托盘」，程序会在右下角后台继续下载，并保持浏览器右键接管在线。",
-                            )
-                            .small()
-                            .weak(),
+                            RichText::new("退出时将自动停止视频号代理并还原网络")
+                                .size(13.0)
+                                .color(pal.text_muted),
                         );
                     }
 
-                    ui.add_space(14.0);
+                    ui.add_space(18.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        if has_tray
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("缩小到托盘")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.primary_btn_bg)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(98.0, 34.0)),
+                                )
+                                .clicked()
+                        {
+                            do_hide = true;
+                        }
+
                         if ui
-                            .button(
-                                RichText::new("确认退出")
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 115, 115)),
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("退出")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(pal.red),
+                                )
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(66.0, 34.0)),
                             )
                             .clicked()
                         {
                             do_quit = true;
                         }
-                        if has_tray
-                            && ui
-                                .button(RichText::new("缩小到托盘").strong())
-                                .clicked()
-                        {
-                            do_hide = true;
-                        }
-                        if ui.button("取消 (Esc)").clicked()
-                            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("取消").size(14.0))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(66.0, 34.0)),
+                            )
+                            .clicked()
                         {
                             do_cancel = true;
                         }
                     });
                 });
+
+            if modal.should_close() {
+                do_cancel = true;
+            }
 
             if do_quit {
                 self.exit_confirm_open = false;
@@ -2592,28 +3014,200 @@ impl RbitApp {
             return;
         }
         egui::Area::new(egui::Id::unique("rbit_toasts_area"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -34.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -40.0))
             .interactable(false)
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &snap.toasts {
-                        let bg = if toast.is_error {
-                            Color32::from_rgba_unmultiplied(150, 35, 35, 235)
+                        let (bg, icon) = if toast.is_error {
+                            (Color32::from_rgba_unmultiplied(185, 28, 28, 242), "!")
                         } else {
-                            Color32::from_rgba_unmultiplied(35, 115, 70, 235)
+                            (Color32::from_rgba_unmultiplied(15, 118, 110, 242), "✓")
                         };
                         egui::Frame::NONE
                             .fill(bg)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
-                                ui.colored_label(Color32::WHITE, &toast.text);
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        Color32::WHITE,
+                                        RichText::new(icon).strong(),
+                                    );
+                                    ui.colored_label(Color32::WHITE, &toast.text);
+                                });
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 });
             });
     }
+}
+
+fn modal_card_frame(pal: &ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface_card)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(20, 18))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+        })
+}
+
+fn render_nav_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    selected: bool,
+    dot_color: Color32,
+    label: &str,
+    count: usize,
+    emphasize_badge: bool,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let bg = if selected {
+        pal.nav_active_bg
+    } else if resp.hovered() {
+        pal.nav_hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    }
+    if selected {
+        // 左侧柔和主题色指示条
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
+            Vec2::new(3.0, rect.height() - 12.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), pal.blue);
+    }
+
+    let mut content_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(10.0, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    content_ui.spacing_mut().item_spacing.x = 8.0;
+    let (dot_rect, _) = content_ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+    content_ui
+        .painter()
+        .circle_filled(dot_rect.center(), 3.2, dot_color);
+    let text_color = if selected {
+        pal.nav_active_fg
+    } else {
+        pal.text_primary
+    };
+    let text = if selected {
+        RichText::new(label).strong().color(text_color)
+    } else {
+        RichText::new(label).color(text_color)
+    };
+    content_ui.label(text);
+
+    content_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let (badge_bg, badge_fg) = if emphasize_badge {
+            (pal.badge_emph_bg, dot_color)
+        } else if selected {
+            (pal.badge_active_bg, pal.nav_active_fg)
+        } else {
+            (pal.badge_bg, pal.text_muted)
+        };
+        egui::Frame::NONE
+            .fill(badge_bg)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(7, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(count.to_string())
+                        .small()
+                        .strong()
+                        .color(badge_fg),
+                );
+            });
+    });
+
+    resp.clicked()
+}
+
+fn render_group_chevron(ui: &mut egui::Ui, expanded: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+    let c = rect.center();
+    let pts = if expanded {
+        vec![
+            egui::pos2(c.x - 4.5, c.y - 2.5),
+            egui::pos2(c.x + 4.5, c.y - 2.5),
+            egui::pos2(c.x, c.y + 3.5),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - 2.5, c.y - 4.5),
+            egui::pos2(c.x + 3.5, c.y),
+            egui::pos2(c.x - 2.5, c.y + 4.5),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn render_progress_bar(
+    ui: &mut egui::Ui,
+    frac: f32,
+    label: &str,
+    fill_color: Color32,
+    pal: &ThemePalette,
+) {
+    let clamped = frac.clamp(0.0, 1.0);
+    let width = ui.available_width().max(72.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    let radius = CornerRadius::same(6);
+
+    // 柔和圆角轨道底色
+    ui.painter().rect_filled(rect, radius, pal.progress_track);
+
+    // 仅在进度 > 0 时绘制填充，严格按比例裁剪，避免 0.0% 出现蓝色圆点遮挡文字
+    if clamped > 0.001 {
+        let fill_w = (rect.width() * clamped).max(3.0).min(rect.width());
+        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        let clipped_painter = ui.painter().with_clip_rect(fill_rect);
+        clipped_painter.rect_filled(rect, radius, fill_color);
+    }
+
+    // 居中高对比度百分比文字
+    let text_color = if clamped >= 0.54 {
+        Color32::WHITE
+    } else {
+        pal.text_primary
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        text_color,
+    );
+}
+
+fn render_protocol_pill(ui: &mut egui::Ui, pal: &ThemePalette, protocol: TaskProtocol) {
+    let (bg, fg) = match protocol {
+        TaskProtocol::Bt => (pal.bt_pill_bg, pal.blue),
+        TaskProtocol::Http => (pal.http_pill_bg, pal.teal),
+        TaskProtocol::Video => (pal.video_pill_bg, pal.orange),
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(protocol.label()).small().strong().color(fg));
+        });
 }
 
 fn render_single_task_row(
@@ -2622,83 +3216,90 @@ fn render_single_task_row(
     selected_task: Option<TaskKey>,
     next_selected: &mut Option<TaskKey>,
     ctx_action: &mut Option<RowContextAction>,
+    pal: &ThemePalette,
 ) {
     let is_selected = selected_task == Some(row_data.key);
-    body.row(26.0, |mut row| {
+    body.row(34.0, |mut row| {
         row.set_selected(is_selected);
 
         row.col(|ui| {
-            let badge_color = match row_data.protocol {
-                TaskProtocol::Bt => Color32::from_rgb(95, 165, 255),
-                TaskProtocol::Http => Color32::from_rgb(65, 205, 170),
-                TaskProtocol::Video => Color32::from_rgb(245, 130, 75),
-            };
-            ui.colored_label(
-                badge_color,
-                RichText::new(row_data.protocol.label()).strong().small(),
-            );
+            render_protocol_pill(ui, pal, row_data.protocol);
         });
         row.col(|ui| {
-            ui.add(egui::Label::new(&row_data.name).truncate());
+            let name_text = if is_selected {
+                RichText::new(&row_data.name).strong().color(pal.text_primary)
+            } else {
+                RichText::new(&row_data.name).color(pal.text_primary)
+            };
+            ui.add(egui::Label::new(name_text).truncate());
         });
         row.col(|ui| {
             if row_data.total_bytes == 0 && !row_data.finished {
-                ui.label(RichText::new("未知").weak());
+                ui.label(RichText::new("未知").color(pal.text_muted));
             } else {
-                ui.label(format_bytes(row_data.total_bytes));
+                ui.label(
+                    RichText::new(format_bytes(row_data.total_bytes)).color(pal.text_primary),
+                );
             }
         });
         row.col(|ui| {
             let frac = row_data.progress_fraction();
             let pct_text = format!("{:.1}%", frac * 100.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .text(pct_text)
-                    .desired_height(16.0),
-            );
+            let bar_fill = match row_data.status {
+                TaskStatusKind::Completed | TaskStatusKind::Seeding => pal.progress_done,
+                TaskStatusKind::Error => pal.progress_err,
+                TaskStatusKind::Paused => pal.progress_paused,
+                TaskStatusKind::Merging => pal.purple,
+                TaskStatusKind::Initializing => pal.amber,
+                TaskStatusKind::Downloading => pal.progress_active,
+            };
+            render_progress_bar(ui, frac, &pct_text, bar_fill, pal);
         });
         row.col(|ui| {
-            let color = status_color(row_data.status);
-            ui.colored_label(color, row_data.status.label_zh());
+            let color = status_color(row_data.status, pal);
+            ui.colored_label(color, RichText::new(row_data.status.label_zh()).strong());
         });
         row.col(|ui| {
             let text = format_speed(row_data.download_speed_bps);
             if row_data.download_speed_bps > 0 {
-                ui.colored_label(Color32::from_rgb(80, 200, 120), text);
+                ui.colored_label(pal.green, RichText::new(text).strong());
             } else {
-                ui.label(RichText::new(text).weak());
+                ui.label(RichText::new(text).color(pal.text_muted));
             }
         });
         row.col(|ui| {
             if row_data.protocol != TaskProtocol::Bt {
-                ui.label(RichText::new("-").weak());
+                ui.label(RichText::new("-").color(pal.text_muted));
             } else {
                 let text = format_speed(row_data.upload_speed_bps);
                 if row_data.upload_speed_bps > 0 {
-                    ui.colored_label(Color32::from_rgb(95, 175, 255), text);
+                    ui.colored_label(pal.blue, RichText::new(text).strong());
                 } else {
-                    ui.label(RichText::new(text).weak());
+                    ui.label(RichText::new(text).color(pal.text_muted));
                 }
             }
         });
         row.col(|ui| {
-            ui.label(&row_data.conn_summary);
+            ui.label(RichText::new(&row_data.conn_summary).color(pal.text_muted));
         });
         row.col(|ui| {
             if row_data.finished {
-                ui.label(RichText::new("已完成").weak());
+                ui.label(RichText::new("已完成").color(pal.text_muted));
             } else {
-                ui.label(format_eta(row_data.eta_secs));
+                ui.label(RichText::new(format_eta(row_data.eta_secs)).color(pal.text_primary));
             }
         });
         row.col(|ui| {
             if row_data.protocol != TaskProtocol::Bt {
-                ui.label(RichText::new("-").weak());
+                ui.label(RichText::new("-").color(pal.text_muted));
             } else {
-                ui.label(format_ratio(
-                    row_data.uploaded_bytes,
-                    row_data.progress_bytes,
-                ));
+                ui.label(
+                    RichText::new(format_ratio(
+                        row_data.uploaded_bytes,
+                        row_data.progress_bytes,
+                    ))
+                    .color(pal.text_muted),
+                );
             }
         });
 
@@ -2762,7 +3363,10 @@ fn render_single_task_row(
 
             ui.separator();
 
-            if ui.button("删除任务...").clicked() {
+            if ui
+                .button(RichText::new("删除任务...").color(pal.red))
+                .clicked()
+            {
                 *ctx_action = Some(RowContextAction::AskDelete(
                     row_data.key,
                     row_data.name.clone(),
@@ -2795,46 +3399,78 @@ impl eframe::App for RbitApp {
         let snap = self.engine.snapshot();
         self.handle_keyboard_shortcuts(&ctx, &snap);
 
+        let pal = ThemePalette::for_mode(self.config.dark_mode);
+
         // 顶部工具栏
         egui::Panel::top("rbit_top_toolbar")
-            .exact_size(38.0)
+            .exact_size(50.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.surface_toolbar)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .inner_margin(Margin::symmetric(12, 8)),
+            )
             .show(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    self.render_toolbar(ui, &snap);
+                    self.render_toolbar(ui, &snap, &pal);
                 });
             });
 
         // 最底部状态栏
         egui::Panel::bottom("rbit_status_bar")
-            .exact_size(26.0)
+            .exact_size(32.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.surface_status)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .inner_margin(Margin::symmetric(12, 4)),
+            )
             .show(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    self.render_status_bar(ui, &snap);
+                    self.render_status_bar(ui, &snap, &pal);
                 });
             });
 
         // 左侧任务分类栏
         egui::Panel::left("rbit_left_sidebar")
             .resizable(true)
-            .default_size(180.0)
-            .size_range(145.0..=280.0)
+            .default_size(216.0)
+            .size_range(185.0..=295.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.surface_sidebar)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .inner_margin(Margin::symmetric(10, 10)),
+            )
             .show(ui, |ui| {
-                self.render_sidebar(ui, &snap);
+                self.render_sidebar(ui, &snap, &pal);
             });
 
         // 底部详情区（位于主内容区下方，类似 qBittorrent）
         egui::Panel::bottom("rbit_detail_panel")
             .resizable(true)
-            .default_size(225.0)
-            .size_range(120.0..=460.0)
+            .default_size(240.0)
+            .size_range(135.0..=480.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.surface_toolbar)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
             .show(ui, |ui| {
                 self.render_detail_panel(ui, &snap);
             });
 
         // 中央任务表格
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.render_task_table(ui, &snap);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.surface_canvas)
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                self.render_task_table(ui, &snap, &pal);
+            });
 
         // 模态弹窗 & Toast 通知
         self.render_dialogs(&ctx, &snap);
@@ -2848,22 +3484,246 @@ impl eframe::App for RbitApp {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
-    if dark_mode {
-        ctx.set_visuals(egui::Visuals::dark());
-    } else {
-        ctx.set_visuals(egui::Visuals::light());
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    surface_toolbar: Color32,
+    surface_sidebar: Color32,
+    surface_canvas: Color32,
+    surface_card: Color32,
+    surface_status: Color32,
+    border_subtle: Color32,
+    text_primary: Color32,
+    text_muted: Color32,
+    primary_btn_bg: Color32,
+    blue: Color32,
+    green: Color32,
+    teal: Color32,
+    orange: Color32,
+    amber: Color32,
+    purple: Color32,
+    red: Color32,
+    nav_active_bg: Color32,
+    nav_hover_bg: Color32,
+    nav_active_fg: Color32,
+    badge_bg: Color32,
+    badge_active_bg: Color32,
+    badge_emph_bg: Color32,
+    bt_pill_bg: Color32,
+    http_pill_bg: Color32,
+    video_pill_bg: Color32,
+    green_pill_bg: Color32,
+    progress_active: Color32,
+    progress_done: Color32,
+    progress_paused: Color32,
+    progress_err: Color32,
+    progress_track: Color32,
+}
+
+impl ThemePalette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                surface_toolbar: Color32::from_rgb(22, 27, 38),
+                surface_sidebar: Color32::from_rgb(20, 25, 35),
+                surface_canvas: Color32::from_rgb(16, 20, 29),
+                surface_card: Color32::from_rgb(26, 33, 47),
+                surface_status: Color32::from_rgb(19, 24, 34),
+                border_subtle: Color32::from_rgb(38, 47, 65),
+                text_primary: Color32::from_rgb(230, 237, 247),
+                text_muted: Color32::from_rgb(139, 155, 180),
+                primary_btn_bg: Color32::from_rgb(37, 99, 235),
+                blue: Color32::from_rgb(96, 165, 250),
+                green: Color32::from_rgb(52, 211, 153),
+                teal: Color32::from_rgb(45, 212, 191),
+                orange: Color32::from_rgb(251, 146, 60),
+                amber: Color32::from_rgb(251, 191, 36),
+                purple: Color32::from_rgb(167, 139, 250),
+                red: Color32::from_rgb(248, 113, 113),
+                nav_active_bg: Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+                nav_hover_bg: Color32::from_rgba_unmultiplied(148, 163, 184, 24),
+                nav_active_fg: Color32::from_rgb(147, 197, 253),
+                badge_bg: Color32::from_rgb(34, 42, 58),
+                badge_active_bg: Color32::from_rgba_unmultiplied(59, 130, 246, 65),
+                badge_emph_bg: Color32::from_rgba_unmultiplied(59, 130, 246, 45),
+                bt_pill_bg: Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+                http_pill_bg: Color32::from_rgba_unmultiplied(20, 184, 166, 40),
+                video_pill_bg: Color32::from_rgba_unmultiplied(249, 115, 22, 42),
+                green_pill_bg: Color32::from_rgba_unmultiplied(16, 185, 129, 38),
+                progress_active: Color32::from_rgb(37, 99, 235),
+                progress_done: Color32::from_rgb(16, 148, 102),
+                progress_paused: Color32::from_rgb(71, 85, 105),
+                progress_err: Color32::from_rgb(185, 45, 45),
+                progress_track: Color32::from_rgb(30, 38, 54),
+            }
+        } else {
+            Self {
+                surface_toolbar: Color32::from_rgb(246, 248, 252),
+                surface_sidebar: Color32::from_rgb(244, 247, 251),
+                surface_canvas: Color32::from_rgb(255, 255, 255),
+                surface_card: Color32::from_rgb(255, 255, 255),
+                surface_status: Color32::from_rgb(244, 247, 251),
+                border_subtle: Color32::from_rgb(226, 232, 240),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_muted: Color32::from_rgb(100, 116, 139),
+                primary_btn_bg: Color32::from_rgb(37, 99, 235),
+                blue: Color32::from_rgb(29, 78, 216),
+                green: Color32::from_rgb(5, 150, 105),
+                teal: Color32::from_rgb(13, 148, 136),
+                orange: Color32::from_rgb(234, 88, 12),
+                amber: Color32::from_rgb(217, 119, 6),
+                purple: Color32::from_rgb(124, 58, 237),
+                red: Color32::from_rgb(220, 38, 38),
+                nav_active_bg: Color32::from_rgb(219, 234, 254),
+                nav_hover_bg: Color32::from_rgb(233, 239, 248),
+                nav_active_fg: Color32::from_rgb(29, 78, 216),
+                badge_bg: Color32::from_rgb(226, 232, 240),
+                badge_active_bg: Color32::from_rgb(191, 219, 254),
+                badge_emph_bg: Color32::from_rgb(219, 234, 254),
+                bt_pill_bg: Color32::from_rgb(219, 234, 254),
+                http_pill_bg: Color32::from_rgb(204, 251, 241),
+                video_pill_bg: Color32::from_rgb(255, 237, 213),
+                green_pill_bg: Color32::from_rgb(209, 250, 229),
+                progress_active: Color32::from_rgb(59, 130, 246),
+                progress_done: Color32::from_rgb(16, 185, 129),
+                progress_paused: Color32::from_rgb(148, 163, 184),
+                progress_err: Color32::from_rgb(239, 68, 68),
+                progress_track: Color32::from_rgb(226, 232, 240),
+            }
+        }
     }
 }
 
-fn status_color(status: TaskStatusKind) -> Color32 {
+fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    let pal = ThemePalette::for_mode(dark_mode);
+    let mut visuals = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    visuals.panel_fill = pal.surface_canvas;
+    visuals.window_fill = if dark_mode {
+        Color32::from_rgb(24, 30, 42)
+    } else {
+        Color32::WHITE
+    };
+    visuals.extreme_bg_color = if dark_mode {
+        Color32::from_rgb(12, 16, 24)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    visuals.faint_bg_color = if dark_mode {
+        Color32::from_rgb(21, 26, 37)
+    } else {
+        Color32::from_rgb(248, 250, 252)
+    };
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0, pal.border_subtle);
+
+    visuals.selection.bg_fill = if dark_mode {
+        Color32::from_rgb(29, 58, 95)
+    } else {
+        Color32::from_rgb(219, 234, 254)
+    };
+    visuals.selection.stroke = Stroke::new(1.0, pal.blue);
+
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_primary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = if dark_mode {
+        Color32::from_rgb(30, 38, 54)
+    } else {
+        Color32::WHITE
+    };
+    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(
+        1.0,
+        if dark_mode {
+            Color32::from_rgb(51, 63, 84)
+        } else {
+            Color32::from_rgb(203, 213, 225)
+        },
+    );
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = if dark_mode {
+        Color32::from_rgb(40, 50, 70)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(
+        1.0,
+        if dark_mode {
+            Color32::from_rgb(76, 94, 124)
+        } else {
+            Color32::from_rgb(148, 163, 184)
+        },
+    );
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = if dark_mode {
+        Color32::from_rgb(47, 61, 87)
+    } else {
+        Color32::from_rgb(226, 232, 240)
+    };
+    visuals.widgets.active.weak_bg_fill = visuals.widgets.active.bg_fill;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.blue);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.text_primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+
+    let theme = if dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+
+    // 统一现代中文字体字号层级、舒适的全局留白与浅/深双色视觉体系
+    ctx.style_mut_of(theme, |style| {
+        style.visuals = visuals;
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::proportional(17.5),
+        );
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::proportional(14.0),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::proportional(13.5),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::monospace(13.0),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::proportional(12.0),
+        );
+
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.spacing.window_margin = Margin::same(16);
+        style.spacing.menu_margin = Margin::same(8);
+        style.spacing.interact_size = Vec2::new(40.0, 26.0);
+        style.spacing.scroll.bar_width = 8.0;
+    });
+}
+
+fn status_color(status: TaskStatusKind, pal: &ThemePalette) -> Color32 {
     match status {
-        TaskStatusKind::Initializing => Color32::from_rgb(230, 180, 70),
-        TaskStatusKind::Downloading => Color32::from_rgb(80, 175, 255),
-        TaskStatusKind::Merging => Color32::from_rgb(175, 130, 255),
-        TaskStatusKind::Seeding | TaskStatusKind::Completed => Color32::from_rgb(80, 200, 120),
-        TaskStatusKind::Paused => Color32::GRAY,
-        TaskStatusKind::Error => Color32::LIGHT_RED,
+        TaskStatusKind::Initializing => pal.amber,
+        TaskStatusKind::Downloading => pal.blue,
+        TaskStatusKind::Merging => pal.purple,
+        TaskStatusKind::Seeding | TaskStatusKind::Completed => pal.green,
+        TaskStatusKind::Paused => pal.text_muted,
+        TaskStatusKind::Error => pal.red,
     }
 }
 
