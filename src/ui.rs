@@ -1010,10 +1010,23 @@ impl RbitApp {
                                         .truncate(),
                                     )
                                     .on_hover_text(format!(
-                                        "{}\n已等待 {} 秒（磁力链接需连到至少 1 个在线做种节点才能获取文件清单；若长时间无响应说明当前无人做种或为死种，可点击左侧 × 取消）",
-                                        pending.full_url, elapsed
+                                        "{}\n当前阶段：{}\n已等待 {} 秒（已开启公共种子缓存秒拉 + Leecher 模式预汇报 + 每 50 秒自动重连；若长时间无响应说明当前无人做种或仅剩强制加密节点，可点击左侧 × 取消）",
+                                        pending.full_url, pending.stage, elapsed
                                     ));
                                 });
+                                if !pending.stage.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&pending.stage)
+                                                    .small()
+                                                    .color(pal.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                }
                                 ui.add_space(3.0);
                             }
                         });
@@ -2623,6 +2636,32 @@ impl RbitApp {
                                 &mut self.settings_dialog.draft.bt_pause_on_complete,
                                 "BT 下载完成后自动暂停做种（方便直接解压/移动/删除文件，不占用文件句柄）",
                             );
+                            ui.checkbox(
+                                &mut self.settings_dialog.draft.enable_torrent_cache,
+                                "磁力解析优先查公开种子缓存（命中后校验 SHA-1 1 秒跳过「解析中」，推荐开启）",
+                            );
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_dialog.draft.bt_proxy_enabled,
+                                    "BT 走 SOCKS5 代理（重启生效）：",
+                                )
+                                .on_hover_text(
+                                    "仅在直连海外 Tracker 或 BT 节点被运营商阻断时按需开启；默认关闭以节省代理流量",
+                                );
+                                let proxy_on = self.settings_dialog.draft.bt_proxy_enabled;
+                                ui.add_enabled(
+                                    proxy_on,
+                                    egui::TextEdit::singleline(
+                                        &mut self.settings_dialog.draft.bt_proxy_url,
+                                    )
+                                    .desired_width(220.0)
+                                    .hint_text("socks5h://127.0.0.1:10808"),
+                                )
+                                .on_hover_text(
+                                    "支持 socks5h://host:port 或直接简写 127.0.0.1:端口（Clash/Mihomo 混合端口可直接填写）",
+                                );
+                            });
 
                             ui.add_space(6.0);
                             ui.checkbox(

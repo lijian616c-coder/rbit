@@ -13,8 +13,9 @@ use librqbit::dht::DhtPersistenceConfig;
 use librqbit::http_api_types::PeerStatsFilter;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ListenerMode,
-    ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
@@ -29,6 +30,10 @@ use crate::format::kib_to_bps;
 use crate::http_dl::{
     HttpAddOutcome, HttpManager, HttpRequestHeaders, HttpTaskSnapshot, HttpTaskSource,
     HttpTaskStatus, fetch_torrent_bytes, is_probable_torrent_url,
+};
+use crate::magnet_boost::{
+    MagnetBoostOutcome, boost_magnet_resolution, dht_bootstrap_addrs, normalize_bt_socks_proxy,
+    parse_magnet_target,
 };
 use crate::trackers::{
     TrackerSyncResult, fetch_public_trackers, load_cached_or_fallback, merge_trackers, to_url_set,
@@ -200,6 +205,7 @@ pub struct PendingAddView {
     pub id: u64,
     pub label: String,
     pub full_url: String,
+    pub stage: String,
     pub started_at: Instant,
 }
 
@@ -498,9 +504,25 @@ async fn create_session(
         ListenerMode::TcpOnly
     };
 
+    let bt_connect_proxy = if config.bt_proxy_enabled {
+        match normalize_bt_socks_proxy(&config.bt_proxy_url) {
+            Ok(proxy) => {
+                tracing::info!("BT 引擎将通过 SOCKS5 代理出站: {proxy}");
+                Some(proxy)
+            }
+            Err(e) => {
+                tracing::warn!("BT SOCKS5 代理配置无效，已回退直连: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let make_opts = |addr: SocketAddr| SessionOptions {
         dht: if config.enable_dht {
             Some(DhtSessionConfig {
+                bootstrap_addrs: Some(dht_bootstrap_addrs()),
                 persistence: Some(DhtPersistenceConfig {
                     config_filename: Some(AppConfig::dht_persistence_file()),
                     ..Default::default()
@@ -520,6 +542,11 @@ async fn create_session(
             enable_upnp_port_forwarding: config.enable_upnp,
             ipv4_only: config.ipv4_only,
             ..Default::default()
+        }),
+        connect: bt_connect_proxy.clone().map(|proxy_url| ConnectionOptions {
+            enable_tcp: true,
+            proxy_url: Some(proxy_url),
+            peer_opts: None,
         }),
         ratelimits: LimitsConfig {
             download_bps: kib_to_bps(config.download_limit_kib),
@@ -1401,11 +1428,19 @@ async fn run_engine_loop(
                             if let Ok(mut cancels) = pending_cancels.write() {
                                 cancels.insert(pending_id, cancel_tx);
                             }
+                            let initial_stage = if is_http_torrent_url {
+                                "正在拉取种子文件...".to_string()
+                            } else if config.enable_torrent_cache {
+                                "查缓存与做种节点...".to_string()
+                            } else {
+                                "正在向 Tracker 预查节点...".to_string()
+                            };
                             if let Ok(mut p) = pending_adds.write() {
                                 p.push(PendingAddView {
                                     id: pending_id,
                                     label: short_label,
                                     full_url: raw_trimmed.clone(),
+                                    stage: initial_stage,
                                     started_at: Instant::now(),
                                 });
                             }
@@ -1418,27 +1453,187 @@ async fn run_engine_loop(
                             let rctx = repaint_ctx.clone();
                             let p_list = pending_adds.clone();
                             let p_cancels = pending_cancels.clone();
-                            let trackers_opt = if active_trackers.is_empty() { None } else { Some(active_trackers) };
+                            let boost_trackers = active_trackers.clone();
+                            let trackers_opt = if active_trackers.is_empty() {
+                                None
+                            } else {
+                                Some(active_trackers)
+                            };
+                            let announce_port = sess.announce_port().unwrap_or(config.listen_port);
+                            let ipv4_only = config.ipv4_only;
+                            let enable_torrent_cache = config.enable_torrent_cache;
 
                             tokio::spawn(async move {
-                                let opts = AddTorrentOptions {
-                                    paused,
-                                    overwrite: true,
-                                    output_folder,
-                                    trackers: trackers_opt,
-                                    ..Default::default()
+                                let update_stage = |stage: String| {
+                                    if let Ok(mut p) = p_list.write()
+                                        && let Some(item) =
+                                            p.iter_mut().find(|x| x.id == pending_id)
+                                    {
+                                        item.stage = stage;
+                                    }
+                                    request_repaint(&rctx);
                                 };
-                                // HTTP(S) .torrent 链接统一携带浏览器 Cookie/Referer/UA 在内存中拉取字节后直接开下正片
+
+                                // HTTP(S) .torrent 链接统一携带浏览器 Cookie/Referer/UA 在内存中拉取字节后直接开下正片；
+                                // 磁力链接先走「HTTPS 公共种子缓存秒拉 + Leecher 模式(left>0)预汇报找 Seeder」，
+                                // 未命中缓存时将发现的做种节点通过 initial_peers 喂给 librqbit，并每 50 秒自动刷新重连一次
                                 let add_fut = async {
                                     if is_http_torrent_url {
-                                        match fetch_torrent_bytes(&client_clone, &final_url, &headers).await {
+                                        let opts = AddTorrentOptions {
+                                            paused,
+                                            overwrite: true,
+                                            output_folder,
+                                            trackers: trackers_opt,
+                                            ..Default::default()
+                                        };
+                                        let res = match fetch_torrent_bytes(
+                                            &client_clone,
+                                            &final_url,
+                                            &headers,
+                                        )
+                                        .await
+                                        {
                                             Ok(bytes) => {
-                                                sess.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await
+                                                sess.add_torrent(
+                                                    AddTorrent::from_bytes(bytes),
+                                                    Some(opts),
+                                                )
+                                                .await
                                             }
                                             Err(e) => Err(e),
+                                        };
+                                        return (res, None::<String>);
+                                    }
+
+                                    let Some(magnet_target) = parse_magnet_target(&final_url)
+                                    else {
+                                        let opts = AddTorrentOptions {
+                                            paused,
+                                            overwrite: true,
+                                            output_folder,
+                                            trackers: trackers_opt,
+                                            ..Default::default()
+                                        };
+                                        let res = sess
+                                            .add_torrent(
+                                                AddTorrent::from_url(final_url),
+                                                Some(opts),
+                                            )
+                                            .await;
+                                        return (res, None::<String>);
+                                    };
+
+                                    let mut round: u32 = 0;
+                                    loop {
+                                        round += 1;
+                                        if round > 1 {
+                                            update_stage(format!(
+                                                "第 {round} 轮重连 · 刷新做种节点..."
+                                            ));
                                         }
-                                    } else {
-                                        sess.add_torrent(AddTorrent::from_url(final_url), Some(opts)).await
+
+                                        let outcome = boost_magnet_resolution(
+                                            &client_clone,
+                                            &magnet_target,
+                                            &boost_trackers,
+                                            announce_port,
+                                            ipv4_only,
+                                            enable_torrent_cache && round == 1,
+                                        )
+                                        .await;
+
+                                        match outcome {
+                                            MagnetBoostOutcome::CachedTorrent {
+                                                bytes,
+                                                source,
+                                                peers,
+                                                ..
+                                            } => {
+                                                update_stage(format!(
+                                                    "命中缓存 ({source})，正在入库..."
+                                                ));
+                                                let mut all_tr =
+                                                    magnet_target.magnet_trackers.clone();
+                                                if let Some(extra) = trackers_opt.as_ref() {
+                                                    all_tr.extend(extra.iter().cloned());
+                                                }
+                                                let opts = AddTorrentOptions {
+                                                    paused,
+                                                    overwrite: true,
+                                                    output_folder: output_folder.clone(),
+                                                    only_files: magnet_target.select_only.clone(),
+                                                    trackers: if all_tr.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(all_tr)
+                                                    },
+                                                    initial_peers: if peers.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(peers)
+                                                    },
+                                                    ..Default::default()
+                                                };
+                                                let res = sess
+                                                    .add_torrent(
+                                                        AddTorrent::from_bytes(bytes),
+                                                        Some(opts),
+                                                    )
+                                                    .await;
+                                                return (res, Some(source));
+                                            }
+                                            MagnetBoostOutcome::DiscoveredPeers(summary) => {
+                                                let stage = if !summary.peers.is_empty() {
+                                                    if summary.max_seeders > 0 {
+                                                        format!(
+                                                            "已发现 {} 节点（汇报 {} 做种），拉取元数据...",
+                                                            summary.peers.len(),
+                                                            summary.max_seeders
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "已发现 {} 个节点，握手拉取元数据...",
+                                                            summary.peers.len()
+                                                        )
+                                                    }
+                                                } else if summary.max_seeders > 0 {
+                                                    format!(
+                                                        "Tracker 汇报 {} 做种，继续寻找节点...",
+                                                        summary.max_seeders
+                                                    )
+                                                } else {
+                                                    "DHT / Tracker 搜索节点中...".to_string()
+                                                };
+                                                update_stage(stage);
+
+                                                let opts = AddTorrentOptions {
+                                                    paused,
+                                                    overwrite: true,
+                                                    output_folder: output_folder.clone(),
+                                                    trackers: trackers_opt.clone(),
+                                                    initial_peers: if summary.peers.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(summary.peers)
+                                                    },
+                                                    ..Default::default()
+                                                };
+
+                                                // 每轮最多等待 50s；超时则重置 librqbit 的单次已试节点缓存并重新向 Tracker 预汇报重试
+                                                match tokio::time::timeout(
+                                                    Duration::from_secs(50),
+                                                    sess.add_torrent(
+                                                        AddTorrent::from_url(final_url.clone()),
+                                                        Some(opts),
+                                                    ),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(res) => return (res, None::<String>),
+                                                    Err(_) => continue,
+                                                }
+                                            }
+                                        }
                                     }
                                 };
 
@@ -1454,7 +1649,7 @@ async fn run_engine_loop(
                                     p.retain(|x| x.id != pending_id);
                                 }
 
-                                let Some(add_res) = maybe_res else {
+                                let Some((add_res, cache_source)) = maybe_res else {
                                     // 用户主动取消解析
                                     request_repaint(&rctx);
                                     return;
@@ -1474,7 +1669,12 @@ async fn run_engine_loop(
                                 match add_res {
                                     Ok(AddTorrentResponse::Added(_, handle)) => {
                                         let name = handle.name().unwrap_or_else(|| handle.info_hash().as_string());
-                                        push_toast(&snap, &rctx, false, format!("已添加 BT 任务：{name}"));
+                                        let msg = if let Some(src) = cache_source {
+                                            format!("已通过缓存 ({src}) 秒拉元数据：{name}")
+                                        } else {
+                                            format!("已添加 BT 任务：{name}")
+                                        };
+                                        push_toast(&snap, &rctx, false, msg);
                                     }
                                     Ok(AddTorrentResponse::AlreadyManaged(_, handle)) => {
                                         let name = handle.name().unwrap_or_else(|| handle.info_hash().as_string());
@@ -1840,7 +2040,16 @@ async fn run_engine_loop(
                             || new_cfg.enable_utp != config.enable_utp
                             || new_cfg.enable_dht != config.enable_dht
                             || new_cfg.ipv4_only != config.ipv4_only
+                            || new_cfg.bt_proxy_enabled != config.bt_proxy_enabled
+                            || new_cfg.bt_proxy_url != config.bt_proxy_url
                             || new_cfg.download_dir != config.download_dir;
+                        let proxy_invalid_msg = if new_cfg.bt_proxy_enabled {
+                            normalize_bt_socks_proxy(&new_cfg.bt_proxy_url)
+                                .err()
+                                .map(|e| format!("BT 代理地址无效（{e}），重启后将回退直连"))
+                        } else {
+                            None
+                        };
 
                         session
                             .ratelimits
@@ -1865,12 +2074,14 @@ async fn run_engine_loop(
                         config = new_cfg;
                         if let Err(e) = config.save() {
                             push_toast(&snapshot, &repaint_ctx, true, format!("保存配置失败：{e:#}"));
+                        } else if let Some(warn_msg) = proxy_invalid_msg {
+                            push_toast(&snapshot, &repaint_ctx, true, warn_msg);
                         } else if need_restart_hint {
                             push_toast(
                                 &snapshot,
                                 &repaint_ctx,
                                 false,
-                                "配置已保存（限速/HTTP线程立即生效，BT监听端口/默认目录将在重启后生效）",
+                                "配置已保存（限速/HTTP线程/缓存加速立即生效，BT 代理/监听端口/默认目录将在重启后生效）",
                             );
                         } else {
                             push_toast(&snapshot, &repaint_ctx, false, "配置已保存并生效");

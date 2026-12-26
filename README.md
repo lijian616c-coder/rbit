@@ -19,7 +19,7 @@
 
 ### BT / 磁力全能（类 qBittorrent 体验）
 - **多源直达，免先下种子**：支持 `.torrent` 文件（含直接拖拽到窗口）、浏览器带登录态 Cookie 内存直拉 `.torrent`、动态 `application/x-bittorrent` 响应自动转交 BT、`magnet:` 磁力链接与 40 位裸 InfoHash。
-- **完整协议栈 & 可控解析**：内置 DHT、TCP + uTP 双栈（含 IPv6）、UPnP 自动端口映射、局域网发现（LSD）、FastResume 与单文件勾选下载；磁力元数据解析时实时显示耗时，支持单项 `×` 取消或「全部取消」，告别失效磁力一直转圈。
+- **完整协议栈 & 磁力极速解析**：内置 DHT（6 节点全球高存活引导）、TCP + uTP 双栈（含 IPv6）、UPnP 自动端口映射、局域网发现（LSD）、FastResume 与单文件勾选下载；解析磁力时并发执行 **HTTPS 公共种子缓存秒拉（本地校验 SHA-1 防篡改）** + **Leecher 模式（`left > 0`）多路 UDP/HTTP Tracker 预汇报找做种节点** + **每 50 秒自动重连刷新**，侧边栏实时显示阶段进度与耗时，并支持单项 `×` 取消或「全部取消」；设置中支持按需开启 **BT 可选 SOCKS5 代理**。
 - **已完成防误重下**：自动维护已完成种子归档记录（`bt_completed.json`），文件解压移走或删除后重启软件不会从 0% 重新拉取；支持在设置中开启「BT 完成后自动暂停做种」。
 - **多源并发公共 Tracker 聚合**：并发拉取并去重多路公开 Tracker 源自动注入任务，内置「精选推荐（400+）」与「极限全量（1300+）」预设，并支持自定义 Tracker。
 - **内置公开种子搜索 & Tracker 查人数（Scrape）**：
@@ -122,6 +122,7 @@ rbit/
 │   ├── config.rs               # JSON 配置持久化与绿色便携模式检测
 │   ├── engine.rs               # 统一异步调度引擎（BT / HTTP / 视频 / 微信视频号）
 │   ├── bt_history.rs           # 已完成 BT 任务归档记录（防止移走文件后误重下）
+│   ├── magnet_boost.rs         # 磁力极速解析（公共缓存 SHA-1 校验秒拉 + Leecher 预汇报 + 6 节点 DHT 引导）
 │   ├── http_dl.rs              # 多线程 Range 分片 HTTP 引擎、断点续传与种子内存直拉
 │   ├── html_media.rs           # Content-Type 自动补全后缀与二级 HTML 原图穿透解析
 │   ├── trackers.rs             # 公共 Tracker 多源并发聚合同步与预设管理

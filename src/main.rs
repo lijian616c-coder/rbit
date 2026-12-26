@@ -9,6 +9,7 @@ mod engine;
 mod format;
 mod html_media;
 mod http_dl;
+mod magnet_boost;
 mod single_instance;
 mod torrent_search;
 mod trackers;

@@ -60,6 +60,12 @@ pub struct AppConfig {
     pub enable_dht: bool,
     /// 仅使用 IPv4（默认 false，推荐双栈以获得 IPv6 加速）
     pub ipv4_only: bool,
+    /// 磁力解析时优先查询公开 .torrent 元数据缓存（本地校验 SHA-1 与 info_hash 一致后秒开）
+    pub enable_torrent_cache: bool,
+    /// BT 引擎（TCP 节点与 HTTP Tracker）是否通过 SOCKS5 代理出站（默认关闭，重启生效）
+    pub bt_proxy_enabled: bool,
+    /// BT SOCKS5 代理地址（例如 socks5h://127.0.0.1:10808 或简写 127.0.0.1:10808）
+    pub bt_proxy_url: String,
     /// 全局下载限速（KiB/s，0 = 不限速）
     pub download_limit_kib: u32,
     /// 全局上传限速（KiB/s，0 = 不限速）
@@ -120,6 +126,9 @@ impl Default for AppConfig {
             enable_utp: true,
             enable_dht: true,
             ipv4_only: false,
+            enable_torrent_cache: true,
+            bt_proxy_enabled: false,
+            bt_proxy_url: String::new(),
             download_limit_kib: 0,
             upload_limit_kib: 0,
             peer_limit: 128,
@@ -281,6 +290,9 @@ mod tests {
         let legacy_json = r#"{"dark_mode": true, "confirm_on_exit": true}"#;
         let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(cfg.close_to_tray);
+        assert!(cfg.enable_torrent_cache);
+        assert!(!cfg.bt_proxy_enabled);
+        assert!(cfg.bt_proxy_url.is_empty());
         assert_eq!(cfg.baidu_threads, 4);
         assert_eq!(cfg.baidu_max_active, 2);
         assert_eq!(cfg.baidu_transfer_dir, "/清流转存");
