@@ -1,8 +1,11 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::{DefaultBodyLimit, State};
+#[cfg(feature = "baidu")]
+use axum::http::HeaderMap;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +15,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
+#[cfg(feature = "baidu")]
+use crate::baidu::BaiduCommand;
 use crate::engine::{AddLinkMode, EngineCommand};
 use crate::format::format_bytes;
 use crate::http_dl::{HttpRequestHeaders, sanitize_filename};
@@ -20,6 +25,7 @@ use crate::http_dl::{HttpRequestHeaders, sanitize_filename};
 struct BridgeState {
     cmd_tx: UnboundedSender<EngineCommand>,
     download_dir: Arc<RwLock<String>>,
+    baidu_logged_in: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -28,6 +34,8 @@ struct PingResponse {
     app: &'static str,
     version: &'static str,
     download_dir: String,
+    baidu_enabled: bool,
+    baidu_logged_in: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +131,170 @@ async fn handle_options() -> Response {
     with_cors(StatusCode::NO_CONTENT.into_response())
 }
 
+#[cfg(feature = "baidu")]
+#[derive(Debug, Deserialize)]
+pub struct BaiduSessionSyncRequest {
+    pub cookie_header: String,
+}
+
+#[cfg(feature = "baidu")]
+#[derive(Debug, Deserialize)]
+pub struct BaiduShareRequest {
+    pub url: String,
+    #[serde(default)]
+    pub pwd: Option<String>,
+    #[serde(default)]
+    pub bdclnd: Option<String>,
+    #[serde(default = "default_true")]
+    pub open: bool,
+}
+
+#[cfg(feature = "baidu")]
+fn default_true() -> bool {
+    true
+}
+
+/// 仅允许浏览器扩展 Origin（chrome-extension:// / moz-extension:// / extension://），拒绝普通网页与无 Origin 请求
+#[cfg(feature = "baidu")]
+fn extension_origin(headers: &HeaderMap) -> Option<&str> {
+    let origin = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
+    if origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("extension://")
+    {
+        Some(origin)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "baidu")]
+fn with_ext_cors(mut resp: Response, origin: Option<&str>) -> Response {
+    let headers = resp.headers_mut();
+    if let Some(o) = origin
+        && let Ok(hv) = HeaderValue::from_str(o)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+    resp
+}
+
+#[cfg(feature = "baidu")]
+async fn handle_baidu_options(headers: HeaderMap) -> Response {
+    let origin = extension_origin(&headers);
+    if origin.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    with_ext_cors(StatusCode::NO_CONTENT.into_response(), origin)
+}
+
+#[cfg(feature = "baidu")]
+async fn handle_baidu_session(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(req): Json<BaiduSessionSyncRequest>,
+) -> Response {
+    let Some(origin) = extension_origin(&headers) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ActionResponse {
+                ok: false,
+                accepted: 0,
+                message: "仅允许清流浏览器扩展同步登录态".to_string(),
+            }),
+        )
+            .into_response();
+    };
+    if req.cookie_header.trim().is_empty() {
+        return with_ext_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ActionResponse {
+                    ok: false,
+                    accepted: 0,
+                    message: "cookie_header 不能为空".to_string(),
+                }),
+            )
+                .into_response(),
+            Some(origin),
+        );
+    }
+    let _ = state.cmd_tx.send(EngineCommand::Baidu(
+        BaiduCommand::SyncSessionFromExtension {
+            cookie_header: req.cookie_header,
+        },
+    ));
+    // 绝不在响应中回显任何 Cookie/凭证内容
+    with_ext_cors(
+        Json(ActionResponse {
+            ok: true,
+            accepted: 1,
+            message: "已接收百度网盘登录态同步".to_string(),
+        })
+        .into_response(),
+        Some(origin),
+    )
+}
+
+#[cfg(feature = "baidu")]
+async fn handle_baidu_share(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(req): Json<BaiduShareRequest>,
+) -> Response {
+    let Some(origin) = extension_origin(&headers) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ActionResponse {
+                ok: false,
+                accepted: 0,
+                message: "仅允许清流浏览器扩展发送分享链接".to_string(),
+            }),
+        )
+            .into_response();
+    };
+    let trimmed = req.url.trim().to_string();
+    if trimmed.is_empty() {
+        return with_ext_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ActionResponse {
+                    ok: false,
+                    accepted: 0,
+                    message: "url 不能为空".to_string(),
+                }),
+            )
+                .into_response(),
+            Some(origin),
+        );
+    }
+    let _ = state
+        .cmd_tx
+        .send(EngineCommand::Baidu(BaiduCommand::ShareOpen {
+            text: trimmed,
+            pwd: req.pwd.filter(|s| !s.trim().is_empty()),
+            bdclnd: req.bdclnd.filter(|s| !s.trim().is_empty()),
+            activate_window: req.open,
+        }));
+    with_ext_cors(
+        Json(ActionResponse {
+            ok: true,
+            accepted: 1,
+            message: "已在清流下载中打开分享链接".to_string(),
+        })
+        .into_response(),
+        Some(origin),
+    )
+}
+
 async fn handle_ping(State(state): State<BridgeState>) -> Response {
     let dir = state
         .download_dir
@@ -135,6 +307,8 @@ async fn handle_ping(State(state): State<BridgeState>) -> Response {
             app: "rbit",
             version: env!("CARGO_PKG_VERSION"),
             download_dir: dir,
+            baidu_enabled: cfg!(feature = "baidu"),
+            baidu_logged_in: state.baidu_logged_in.load(Ordering::Relaxed),
         })
         .into_response(),
     )
@@ -380,6 +554,7 @@ pub async fn spawn_bridge_server(
     port: u16,
     cmd_tx: UnboundedSender<EngineCommand>,
     download_dir: Arc<RwLock<String>>,
+    baidu_logged_in: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<SocketAddr> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -389,9 +564,10 @@ pub async fn spawn_bridge_server(
     let state = BridgeState {
         cmd_tx,
         download_dir,
+        baidu_logged_in,
     };
 
-    let app = Router::new()
+    let router = Router::new()
         .route("/api/ping", get(handle_ping).options(handle_options))
         .route("/api/add", post(handle_add).options(handle_options))
         .route(
@@ -403,7 +579,20 @@ pub async fn spawn_bridge_server(
             post(handle_save_text)
                 .options(handle_options)
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        );
+
+    #[cfg(feature = "baidu")]
+    let router = router
+        .route(
+            "/api/baidu/session",
+            post(handle_baidu_session).options(handle_baidu_options),
         )
+        .route(
+            "/api/baidu/share",
+            post(handle_baidu_share).options(handle_baidu_options),
+        );
+
+    let app = router
         .fallback(|method: Method| async move {
             if method == Method::OPTIONS {
                 handle_options().await
@@ -436,7 +625,10 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (shut_tx, shut_rx) = watch::channel(false);
         let dl_dir = Arc::new(RwLock::new("/tmp/rbit-downloads".to_string()));
-        let bound = spawn_bridge_server(0, tx, dl_dir, shut_rx).await.unwrap();
+        let baidu_in = Arc::new(AtomicBool::new(false));
+        let bound = spawn_bridge_server(0, tx, dl_dir, baidu_in, shut_rx)
+            .await
+            .unwrap();
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let ping_resp = client
@@ -486,7 +678,10 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
         let dl_dir = Arc::new(RwLock::new(tmp_dir.to_string_lossy().into_owned()));
-        let bound = spawn_bridge_server(0, tx, dl_dir, shut_rx).await.unwrap();
+        let baidu_in = Arc::new(AtomicBool::new(false));
+        let bound = spawn_bridge_server(0, tx, dl_dir, baidu_in, shut_rx)
+            .await
+            .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let resp1 = client
@@ -525,5 +720,86 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(feature = "baidu")]
+    #[tokio::test]
+    async fn test_bridge_baidu_endpoints_enforce_extension_origin() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let dl_dir = Arc::new(RwLock::new("/tmp".to_string()));
+        let baidu_in = Arc::new(AtomicBool::new(true));
+        let bound = spawn_bridge_server(0, tx, dl_dir, baidu_in, shut_rx)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // /api/ping 暴露登录状态布尔值（不含任何凭证）
+        let ping_text = client
+            .get(format!("http://{bound}/api/ping"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let ping: serde_json::Value = serde_json::from_str(&ping_text).unwrap();
+        assert_eq!(ping["baidu_enabled"], true);
+        assert_eq!(ping["baidu_logged_in"], true);
+
+        // 1. 普通网页 Origin 必须被 403 拒绝
+        let evil = client
+            .post(format!("http://{bound}/api/baidu/session"))
+            .header("Origin", "https://evil.example")
+            .header("Content-Type", "application/json")
+            .body(r#"{"cookie_header":"BDUSS=secret12345678901234567890"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+
+        // 2. 缺失 Origin 也必须被 403 拒绝
+        let no_origin = client
+            .post(format!("http://{bound}/api/baidu/share"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"url":"https://pan.baidu.com/s/1abc"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+        // 3. 合法扩展 Origin 放行且响应不回显凭证
+        let ok_sess = client
+            .post(format!("http://{bound}/api/baidu/session"))
+            .header("Origin", "chrome-extension://abcdefghijklmnop")
+            .header("Content-Type", "application/json")
+            .body(r#"{"cookie_header":"BDUSS=secret12345678901234567890; STOKEN=tok"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sess.status(), StatusCode::OK);
+        let body = ok_sess.text().await.unwrap();
+        assert!(!body.contains("secret12345678901234567890"));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineCommand::Baidu(BaiduCommand::SyncSessionFromExtension { .. })
+        ));
+
+        let ok_share = client
+            .post(format!("http://{bound}/api/baidu/share"))
+            .header("Origin", "chrome-extension://abcdefghijklmnop")
+            .header("Content-Type", "application/json")
+            .body(r#"{"url":"https://pan.baidu.com/s/1abc","pwd":"x9y8","bdclnd":"c1","open":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_share.status(), StatusCode::OK);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            EngineCommand::Baidu(BaiduCommand::ShareOpen { activate_window: true, .. })
+        ));
+
+        let _ = shut_tx.send(true);
     }
 }

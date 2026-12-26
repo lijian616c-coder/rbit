@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+#[cfg(feature = "baidu")]
+use crate::config::DEFAULT_BAIDU_DOWNLOAD_UA;
 use crate::config::{AppConfig, default_tracker_list_urls, extreme_tracker_list_urls};
 use crate::engine::{
     AddLinkMode, EngineCommand, EngineHandle, EngineSnapshot, SelectedDetailView, TaskKey,
@@ -16,7 +18,16 @@ use crate::trackers::parse_tracker_lines;
 use crate::tray::{TrayAction, TrayController};
 use crate::video_dl::VideoTaskSnapshot;
 
+#[cfg(feature = "baidu")]
+mod baidu_pan;
 mod torrent_search;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainView {
+    Tasks,
+    #[cfg(feature = "baidu")]
+    BaiduPan,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {
@@ -34,6 +45,7 @@ enum ProtocolFilter {
     BtOnly,
     HttpOnly,
     VideoOnly,
+    PanOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +111,9 @@ struct SettingsDialog {
 pub struct RbitApp {
     config: AppConfig,
     engine: EngineHandle,
+    main_view: MainView,
+    #[cfg(feature = "baidu")]
+    baidu_ui: baidu_pan::BaiduPanUi,
     filter: CategoryFilter,
     protocol_filter: ProtocolFilter,
     search_query: String,
@@ -145,30 +160,35 @@ impl RbitApp {
             }
         };
 
-        // 注册单实例本地唤醒监听：再次双击桌面快捷方式 / rbit.exe 时直接呼出托盘中的本窗口
-        if let Some(t) = &tray {
-            crate::single_instance::start_activation_listener(
-                t.native_hwnd(),
-                t.activation_callback(cc.egui_ctx.clone()),
-            );
+        // 注册单实例本地唤醒监听与引擎窗口唤醒回调（扩展点「用清流下载」或再次双击 exe 时自动从托盘呼出窗口）
+        let activator: std::sync::Arc<dyn Fn() + Send + Sync> = if let Some(t) = &tray {
+            let cb = t.activation_callback(cc.egui_ctx.clone());
+            crate::single_instance::start_activation_listener(t.native_hwnd(), cb.clone());
+            cb
         } else {
             let hwnd = crate::tray::extract_native_hwnd(cc);
             let ctx_cb = cc.egui_ctx.clone();
-            crate::single_instance::start_activation_listener(
-                hwnd,
-                std::sync::Arc::new(move || {
-                    crate::tray::restore_native_window(hwnd);
-                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx_cb.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx_cb.request_repaint();
-                }),
-            );
-        }
+            let cb: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                crate::tray::restore_native_window(hwnd);
+                ctx_cb.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx_cb.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx_cb.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx_cb.request_repaint();
+            });
+            crate::single_instance::start_activation_listener(hwnd, cb.clone());
+            cb
+        };
+        engine.set_window_activator(activator);
+
+        #[cfg(feature = "baidu")]
+        let baidu_ui = baidu_pan::BaiduPanUi::new(config.baidu_transfer_dir.clone());
 
         Self {
             config,
             engine,
+            main_view: MainView::Tasks,
+            #[cfg(feature = "baidu")]
+            baidu_ui,
             filter: CategoryFilter::All,
             protocol_filter: ProtocolFilter::All,
             search_query: String::new(),
@@ -219,18 +239,26 @@ impl RbitApp {
             }
         }
 
-        // 2. 拦截点击窗口关闭按钮 (X)，弹出退出确认提示
+        // 2. 拦截点击窗口关闭按钮 (X)：默认直接隐藏到托盘后台继续下载（完全退出仅限托盘菜单），关闭该选项后回退为退出确认提示
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         let tray_force_quit = self.tray.as_ref().is_some_and(|t| t.should_force_quit());
-        if close_requested && !self.allow_close && !tray_force_quit && self.config.confirm_on_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.exit_confirm_open = true;
-            if let Some(tray) = &self.tray
-                && tray.is_hidden()
+        if close_requested && !self.allow_close && !tray_force_quit {
+            if self.config.close_to_tray
+                && let Some(tray) = &self.tray
             {
-                tray.show_window(ctx);
-                self.restore_grace_until = Some(Instant::now() + Duration::from_millis(500));
-                restored_this_frame = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_confirm_open = false;
+                tray.hide_to_tray(ctx);
+            } else if self.config.confirm_on_exit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_confirm_open = true;
+                if let Some(tray) = &self.tray
+                    && tray.is_hidden()
+                {
+                    tray.show_window(ctx);
+                    self.restore_grace_until = Some(Instant::now() + Duration::from_millis(500));
+                    restored_this_frame = true;
+                }
             }
         }
 
@@ -347,8 +375,15 @@ impl RbitApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
-        // 弹窗打开或正在文本框输入时不触发主列表快捷键
-        if self.add_dialog.open
+        #[cfg(feature = "baidu")]
+        let baidu_modal_open = self.baidu_ui.is_modal_open(&self.engine.baidu_state());
+        #[cfg(not(feature = "baidu"))]
+        let baidu_modal_open = false;
+
+        // 弹窗打开、位于网盘视图或正在文本框输入时不触发主列表快捷键
+        if self.main_view != MainView::Tasks
+            || baidu_modal_open
+            || self.add_dialog.open
             || self.torrent_search.open
             || self.settings_dialog.open
             || self.wechat_dialog_open
@@ -441,6 +476,7 @@ impl RbitApp {
                 ProtocolFilter::BtOnly => t.protocol == TaskProtocol::Bt,
                 ProtocolFilter::HttpOnly => t.protocol == TaskProtocol::Http,
                 ProtocolFilter::VideoOnly => t.protocol == TaskProtocol::Video,
+                ProtocolFilter::PanOnly => t.protocol == TaskProtocol::Pan,
             })
             .filter(|t| match self.filter {
                 CategoryFilter::All => true,
@@ -731,11 +767,65 @@ impl RbitApp {
             .iter()
             .filter(|t| t.protocol == TaskProtocol::Video)
             .count();
+        let pan_count = snap
+            .tasks
+            .iter()
+            .filter(|t| t.protocol == TaskProtocol::Pan)
+            .count();
 
         egui::ScrollArea::vertical()
             .id_salt("rbit_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                #[cfg(feature = "baidu")]
+                {
+                    let logged_in = self
+                        .engine
+                        .baidu_state()
+                        .read()
+                        .is_ok_and(|g| g.account.is_some());
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("云盘集成")
+                            .small()
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    let (dot_col, status_txt) = if logged_in {
+                        (pal.green, "已登录")
+                    } else {
+                        (pal.text_muted, "未登录")
+                    };
+                    if render_nav_row_text(
+                        ui,
+                        pal,
+                        self.main_view == MainView::BaiduPan,
+                        dot_col,
+                        "百度网盘",
+                        status_txt,
+                        logged_in,
+                    ) {
+                        self.main_view = MainView::BaiduPan;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new(RichText::new("＋ 分享链接转存").small().strong())
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("粘贴 pan.baidu.com/s/... 链接并转存下载")
+                        .clicked()
+                    {
+                        self.baidu_ui
+                            .open_share_modal(&self.config.baidu_transfer_dir);
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                }
+
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("任务状态")
@@ -758,12 +848,13 @@ impl RbitApp {
                     if render_nav_row(
                         ui,
                         pal,
-                        self.filter == cat,
+                        self.main_view == MainView::Tasks && self.filter == cat,
                         dot,
                         label,
                         count,
                         emphasize,
                     ) {
+                        self.main_view = MainView::Tasks;
                         self.filter = cat;
                     }
                     ui.add_space(2.0);
@@ -785,9 +876,18 @@ impl RbitApp {
                     (ProtocolFilter::BtOnly, pal.blue, "BT / 磁力", bt_count),
                     (ProtocolFilter::HttpOnly, pal.teal, "HTTP 直链", http_count),
                     (ProtocolFilter::VideoOnly, pal.orange, "视频站点", video_count),
+                    (ProtocolFilter::PanOnly, pal.green, "百度网盘", pan_count),
                 ] {
-                    if render_nav_row(ui, pal, self.protocol_filter == pf, dot, label, count, false)
-                    {
+                    if render_nav_row(
+                        ui,
+                        pal,
+                        self.main_view == MainView::Tasks && self.protocol_filter == pf,
+                        dot,
+                        label,
+                        count,
+                        false,
+                    ) {
+                        self.main_view = MainView::Tasks;
                         self.protocol_filter = pf;
                     }
                     ui.add_space(2.0);
@@ -2550,14 +2650,84 @@ impl RbitApp {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.checkbox(
+                                    &mut self.settings_dialog.draft.close_to_tray,
+                                    "点击关闭按钮 (X) 时最小化到托盘（仅托盘右键「完全退出」可退出）",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
                                     &mut self.settings_dialog.draft.minimize_to_tray,
                                     "最小化时自动缩小到右下角系统托盘",
                                 );
-                                ui.checkbox(
-                                    &mut self.settings_dialog.draft.confirm_on_exit,
-                                    "点击关闭按钮 (X) 时弹出退出确认提示",
+                                let close_to_tray = self.settings_dialog.draft.close_to_tray;
+                                ui.add_enabled(
+                                    !close_to_tray,
+                                    egui::Checkbox::new(
+                                        &mut self.settings_dialog.draft.confirm_on_exit,
+                                        "点击关闭按钮 (X) 时弹出退出确认提示",
+                                    ),
                                 );
                             });
+
+                            #[cfg(feature = "baidu")]
+                            {
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.heading("百度网盘（与 RBIT 共用下载引擎）");
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("单文件分片线程（非会员建议 ≤4）：");
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.settings_dialog.draft.baidu_threads,
+                                        )
+                                        .range(1..=16),
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.label("同时下载文件数：");
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.settings_dialog.draft.baidu_max_active,
+                                        )
+                                        .range(1..=8),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("分享默认转存目录：");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_dialog.draft.baidu_transfer_dir,
+                                        )
+                                        .desired_width(240.0)
+                                        .hint_text("/清流转存"),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("下载 User-Agent：");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_dialog.draft.baidu_download_ua,
+                                        )
+                                        .desired_width(280.0),
+                                    );
+                                    if ui.small_button("默认客户端 UA").clicked() {
+                                        self.settings_dialog.draft.baidu_download_ua =
+                                            DEFAULT_BAIDU_DOWNLOAD_UA.to_string();
+                                    }
+                                    if ui.small_button("pan.baidu.com").clicked() {
+                                        self.settings_dialog.draft.baidu_download_ua =
+                                            "pan.baidu.com".to_string();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut self.settings_dialog.draft.baidu_sync_from_extension,
+                                    "允许清流浏览器扩展自动同步浏览器中的百度网盘登录态",
+                                );
+                            }
 
                             ui.add_space(10.0);
                             ui.separator();
@@ -2709,6 +2879,11 @@ impl RbitApp {
             if save_clicked {
                 let mut new_cfg = self.settings_dialog.draft.clone();
                 new_cfg.http_threads = new_cfg.http_threads.clamp(1, 32);
+                new_cfg.baidu_threads = new_cfg.baidu_threads.clamp(1, 16);
+                new_cfg.baidu_max_active = new_cfg.baidu_max_active.clamp(1, 8);
+                #[cfg(feature = "baidu")]
+                self.baidu_ui
+                    .update_default_transfer_dir(&new_cfg.baidu_transfer_dir);
                 let dir_trimmed = self.settings_dialog.download_dir_text.trim();
                 if !dir_trimmed.is_empty() {
                     new_cfg.download_dir = dir_trimmed.into();
@@ -3007,6 +3182,14 @@ impl RbitApp {
                 self.exit_confirm_open = false;
             }
         }
+
+        // 7. 百度网盘分享链接转存下载弹窗
+        #[cfg(feature = "baidu")]
+        {
+            let pal = ThemePalette::for_mode(self.config.dark_mode);
+            self.baidu_ui
+                .render_share_dialog(ctx, &self.engine, &self.config, &pal);
+        }
     }
 
     fn render_toasts(&self, ctx: &egui::Context, snap: &EngineSnapshot) {
@@ -3065,6 +3248,19 @@ fn render_nav_row(
     dot_color: Color32,
     label: &str,
     count: usize,
+    emphasize_badge: bool,
+) -> bool {
+    let badge = count.to_string();
+    render_nav_row_text(ui, pal, selected, dot_color, label, &badge, emphasize_badge)
+}
+
+fn render_nav_row_text(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    selected: bool,
+    dot_color: Color32,
+    label: &str,
+    badge_text: &str,
     emphasize_badge: bool,
 ) -> bool {
     let width = ui.available_width();
@@ -3127,7 +3323,7 @@ fn render_nav_row(
             .inner_margin(Margin::symmetric(7, 1))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(count.to_string())
+                    RichText::new(badge_text)
                         .small()
                         .strong()
                         .color(badge_fg),
@@ -3200,6 +3396,7 @@ fn render_protocol_pill(ui: &mut egui::Ui, pal: &ThemePalette, protocol: TaskPro
         TaskProtocol::Bt => (pal.bt_pill_bg, pal.blue),
         TaskProtocol::Http => (pal.http_pill_bg, pal.teal),
         TaskProtocol::Video => (pal.video_pill_bg, pal.orange),
+        TaskProtocol::Pan => (pal.green_pill_bg, pal.green),
     };
     egui::Frame::NONE
         .fill(bg)
@@ -3359,6 +3556,14 @@ fn render_single_task_row(
                         ui.close();
                     }
                 }
+                TaskProtocol::Pan => {
+                    if ui.button("复制网盘路径").clicked() {
+                        *ctx_action = Some(RowContextAction::CopyText(
+                            row_data.source_id.clone(),
+                        ));
+                        ui.close();
+                    }
+                }
             }
 
             ui.separator();
@@ -3446,30 +3651,37 @@ impl eframe::App for RbitApp {
                 self.render_sidebar(ui, &snap, &pal);
             });
 
-        // 底部详情区（位于主内容区下方，类似 qBittorrent）
-        egui::Panel::bottom("rbit_detail_panel")
-            .resizable(true)
-            .default_size(240.0)
-            .size_range(135.0..=480.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.surface_toolbar)
-                    .stroke(Stroke::new(1.0, pal.border_subtle))
-                    .inner_margin(Margin::symmetric(14, 10)),
-            )
-            .show(ui, |ui| {
-                self.render_detail_panel(ui, &snap);
-            });
+        // 底部详情区仅在任务列表视图下显示，网盘浏览页享有完整纵向视野
+        if self.main_view == MainView::Tasks {
+            egui::Panel::bottom("rbit_detail_panel")
+                .resizable(true)
+                .default_size(240.0)
+                .size_range(135.0..=480.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(pal.surface_toolbar)
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
+                        .inner_margin(Margin::symmetric(14, 10)),
+                )
+                .show(ui, |ui| {
+                    self.render_detail_panel(ui, &snap);
+                });
+        }
 
-        // 中央任务表格
+        // 中央主内容区（下载任务列表 / 百度网盘浏览）
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(pal.surface_canvas)
                     .inner_margin(Margin::symmetric(10, 6)),
             )
-            .show(ui, |ui| {
-                self.render_task_table(ui, &snap, &pal);
+            .show(ui, |ui| match self.main_view {
+                MainView::Tasks => self.render_task_table(ui, &snap, &pal),
+                #[cfg(feature = "baidu")]
+                MainView::BaiduPan => {
+                    self.baidu_ui
+                        .render_main(ui, &ctx, &self.engine, &snap, &self.config, &pal);
+                }
             });
 
         // 模态弹窗 & Toast 通知

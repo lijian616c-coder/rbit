@@ -127,6 +127,33 @@ pub struct HttpRequestHeaders {
     pub cookie: Option<String>,
 }
 
+/// 任务来源：用于在临时下载链接（如网盘 dlink）过期后重新解析出新的直链
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpTaskSource {
+    BaiduPan { path: String, fs_id: u64 },
+}
+
+/// 链接刷新结果：按优先级排列的候选直链 + 配套请求头
+#[derive(Debug, Clone)]
+pub struct RefreshedLink {
+    pub urls: Vec<String>,
+    pub headers: HttpRequestHeaders,
+}
+
+pub type LinkRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<RefreshedLink>> + Send>>;
+pub type LinkRefresher = Arc<dyn Fn(HttpTaskSource) -> LinkRefreshFuture + Send + Sync>;
+
+/// 带来源的任务下载出错时最多自动续签重试的次数
+const MAX_AUTO_LINK_REFRESH: u8 = 1;
+
+/// 临时链接失效的典型错误（403 / 401 / 410 / 服务器不再返回 206 分片等）
+fn looks_like_link_expired(err: &str) -> bool {
+    ["403", "401", "410", "未返回 206", "错误状态码", "ETag"]
+        .iter()
+        .any(|m| err.contains(m))
+}
+
 fn apply_extra_headers(mut req: RequestBuilder, headers: &HttpRequestHeaders) -> RequestBuilder {
     if let Some(ref r) = headers.referer
         && !r.trim().is_empty()
@@ -167,6 +194,9 @@ pub struct HttpTaskRecord {
     pub status: HttpTaskStatus,
     pub error: Option<String>,
     pub created_ts: u64,
+    /// 任务来源（旧版 http_tasks.json 无此字段，默认 None）
+    #[serde(default)]
+    pub source: Option<HttpTaskSource>,
 }
 
 impl HttpTaskRecord {
@@ -201,6 +231,7 @@ pub struct HttpTaskSnapshot {
     pub download_speed_bps: u64,
     pub eta_secs: Option<u64>,
     pub segments: Vec<HttpSegmentView>,
+    pub source: Option<HttpTaskSource>,
 }
 
 /// 轻量级异步全局下载限速令牌桶（0 表示不限速）
@@ -279,6 +310,8 @@ struct HttpManagerInner {
     running: HashMap<u64, RunningHandle>,
     speeds: HashMap<u64, SpeedTracker>,
     session_fetched_bytes: u64,
+    /// 带来源任务自动续签重试计数（用户手动继续或成功完成后清零）
+    auto_refresh_attempts: HashMap<u64, u8>,
 }
 
 /// 管理所有 HTTP/HTTPS 多线程分片下载任务与断点续传持久化
@@ -290,6 +323,8 @@ pub struct HttpManager {
     rate_limiter: Arc<AsyncRateLimiter>,
     /// 限制 HTML 二级页面并发解析数，防止批量下载画廊触发站点限流
     html_resolve_sem: Arc<Semaphore>,
+    /// 带来源任务的临时链接刷新器（由网盘模块注册）
+    refresher: Arc<RwLock<Option<LinkRefresher>>>,
 }
 
 impl HttpManager {
@@ -317,12 +352,197 @@ impl HttpManager {
                 running: HashMap::new(),
                 speeds: HashMap::new(),
                 session_fetched_bytes: 0,
+                auto_refresh_attempts: HashMap::new(),
             })),
             client,
             state_file,
             rate_limiter: Arc::new(AsyncRateLimiter::new(download_limit_bps)),
             html_resolve_sem: Arc::new(Semaphore::new(2)),
+            refresher: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// 注册带来源任务的临时链接刷新器
+    #[cfg_attr(not(feature = "baidu"), allow(dead_code))]
+    pub fn set_link_refresher(&self, refresher: LinkRefresher) {
+        if let Ok(mut g) = self.refresher.write() {
+            *g = Some(refresher);
+        }
+    }
+
+    /// 全部带来源任务的 `(id, 状态)`，供网盘模块做并发排队调度
+    #[cfg_attr(not(feature = "baidu"), allow(dead_code))]
+    pub fn sourced_task_states(&self) -> Vec<(u64, HttpTaskStatus)> {
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut v: Vec<(u64, HttpTaskStatus)> = g
+            .tasks
+            .values()
+            .filter(|r| r.source.is_some())
+            .map(|r| {
+                let st = if g.running.contains_key(&r.id) && r.status == HttpTaskStatus::Paused {
+                    HttpTaskStatus::Downloading
+                } else {
+                    r.status
+                };
+                (r.id, st)
+            })
+            .collect();
+        v.sort_unstable_by_key(|(id, _)| *id);
+        v
+    }
+
+    /// 新增一个「带来源、暂不解析直链」的暂停任务：真正开始下载（resume）时才通过刷新器取得最新直链，
+    /// 适合网盘整目录排队下载（避免提前解析的 dlink 在排队期间过期）
+    #[cfg_attr(not(feature = "baidu"), allow(dead_code))]
+    pub fn add_deferred_sourced_task(
+        &self,
+        filename: &str,
+        size_hint: Option<u64>,
+        output_folder: PathBuf,
+        threads: usize,
+        headers: HttpRequestHeaders,
+        source: HttpTaskSource,
+    ) -> anyhow::Result<u64> {
+        std::fs::create_dir_all(&output_folder)
+            .with_context(|| format!("创建下载目录失败: {}", output_folder.display()))?;
+        let safe_name = sanitize_filename(filename);
+        let id = {
+            let mut g = self.inner.write().unwrap();
+            let id = g.next_id;
+            g.next_id += 1;
+            let reserved: Vec<PathBuf> = g
+                .tasks
+                .values()
+                .filter(|r| r.status != HttpTaskStatus::Completed)
+                .map(|r| r.final_path.clone())
+                .collect();
+            let final_path = unique_target_path_excluding(&output_folder, &safe_name, &reserved);
+            let part_path = make_part_path(&final_path);
+            let rec = HttpTaskRecord {
+                id,
+                url: String::new(),
+                final_url: String::new(),
+                filename: final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string(),
+                output_folder,
+                part_path,
+                final_path,
+                total_bytes: size_hint,
+                accept_ranges: false,
+                single_stream: true,
+                etag: None,
+                last_modified: None,
+                headers,
+                threads: threads.clamp(1, 32),
+                segments: Vec::new(),
+                status: HttpTaskStatus::Paused,
+                error: None,
+                created_ts: now_unix_secs(),
+                source: Some(source),
+            };
+            g.tasks.insert(id, rec);
+            id
+        };
+        self.save_state();
+        Ok(id)
+    }
+
+    /// 通过刷新器重新解析带来源任务的直链并探测：文件大小不变则保留已下载分片无缝续传，否则重建分片
+    async fn refresh_sourced_link(&self, id: u64, source: HttpTaskSource) -> anyhow::Result<()> {
+        let refresher = self
+            .refresher
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .context("下载链接已过期且刷新服务未就绪（请先登录百度网盘）")?;
+
+        if let Ok(mut g) = self.inner.write()
+            && let Some(rec) = g.tasks.get_mut(&id)
+        {
+            rec.status = HttpTaskStatus::Probing;
+            rec.error = None;
+        }
+
+        let fresh = refresher(source).await?;
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut picked: Option<(String, ProbeInfo)> = None;
+        for candidate in &fresh.urls {
+            match probe_http_resource(&self.client, candidate, &fresh.headers).await {
+                Ok(p) => {
+                    picked = Some((candidate.clone(), p));
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!("候选直链探测失败 {candidate}: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let (url, probe) = match picked {
+            Some(v) => v,
+            None => {
+                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到可用的下载直链")));
+            }
+        };
+
+        let mut g = self.inner.write().unwrap();
+        let rec = g.tasks.get_mut(&id).context("HTTP 任务不存在")?;
+        let size_changed = !rec.segments.is_empty()
+            && rec.total_bytes.is_some()
+            && probe.total_bytes.is_some()
+            && rec.total_bytes != probe.total_bytes;
+        let mode_changed = !rec.segments.is_empty()
+            && (rec.single_stream != !(probe.accept_ranges && probe.total_bytes.is_some_and(|t| t > 0)));
+        let rebuild = rec.segments.is_empty() || size_changed || mode_changed || rec.single_stream;
+
+        rec.url = url;
+        rec.final_url = probe.final_url;
+        rec.headers = fresh.headers;
+        rec.etag = probe.etag;
+        rec.last_modified = probe.last_modified;
+        if rebuild {
+            rec.total_bytes = probe.total_bytes;
+            rec.accept_ranges = probe.accept_ranges;
+            let (single_stream, segments) = match probe.total_bytes {
+                Some(total) if total > 0 && probe.accept_ranges => {
+                    let seg_count = if total >= MIN_SPLIT_SIZE { rec.threads } else { 1 };
+                    (false, build_segments(total, seg_count))
+                }
+                Some(0) => (false, Vec::new()),
+                _ => (
+                    true,
+                    vec![HttpSegmentState {
+                        index: 0,
+                        start: 0,
+                        end: 0,
+                        downloaded: 0,
+                    }],
+                ),
+            };
+            rec.single_stream = single_stream;
+            rec.segments = segments;
+            if size_changed {
+                let _ = std::fs::remove_file(&rec.part_path);
+            }
+        } else if !rec.part_path.exists() {
+            for seg in &mut rec.segments {
+                seg.downloaded = 0;
+            }
+        }
+
+        if probe.total_bytes == Some(0) {
+            let _ = std::fs::File::create(&rec.final_path);
+            rec.status = HttpTaskStatus::Completed;
+        } else {
+            rec.status = HttpTaskStatus::Downloading;
+        }
+        rec.error = None;
+        Ok(())
     }
 
     pub fn set_download_limit_bps(&self, bps: u64) {
@@ -494,6 +714,7 @@ impl HttpManager {
                 download_speed_bps: dl_bps,
                 eta_secs,
                 segments,
+                source: rec.source,
             });
         }
 
@@ -557,6 +778,7 @@ impl HttpManager {
                 status: HttpTaskStatus::Probing,
                 error: None,
                 created_ts: now_unix_secs(),
+                source: None,
             };
             g.tasks.insert(id, rec);
             id
@@ -727,6 +949,51 @@ impl HttpManager {
     }
 
     pub async fn resume(&self, id: u64) -> anyhow::Result<()> {
+        self.resume_inner(id, false).await
+    }
+
+    async fn resume_inner(&self, id: u64, auto: bool) -> anyhow::Result<()> {
+        // 带来源的任务（网盘等临时直链）：每次继续前先重新解析最新直链，再无缝续传
+        let source = {
+            let mut g = self.inner.write().unwrap();
+            if !auto {
+                g.auto_refresh_attempts.remove(&id);
+            }
+            if g.running.contains_key(&id) {
+                return Ok(());
+            }
+            let Some(rec) = g.tasks.get(&id) else {
+                bail!("HTTP 任务 {id} 不存在");
+            };
+            if rec.status == HttpTaskStatus::Completed {
+                return Ok(());
+            }
+            rec.source.clone()
+        };
+        if let Some(src) = source {
+            if let Err(e) = self.refresh_sourced_link(id, src).await {
+                if let Ok(mut g) = self.inner.write()
+                    && let Some(rec) = g.tasks.get_mut(&id)
+                {
+                    rec.status = HttpTaskStatus::Error;
+                    rec.error = Some(format!("获取下载直链失败: {e:#}"));
+                }
+                self.save_state();
+                return Err(e);
+            }
+            self.save_state();
+            let completed = self
+                .inner
+                .read()
+                .ok()
+                .and_then(|g| g.tasks.get(&id).map(|r| r.status == HttpTaskStatus::Completed))
+                .unwrap_or(false);
+            if completed {
+                return Ok(());
+            }
+            return self.start_workers(id).await;
+        }
+
         let should_start = {
             let mut g = self.inner.write().unwrap();
             if g.running.contains_key(&id) {
@@ -849,17 +1116,18 @@ impl HttpManager {
     }
 
     pub async fn resume_all(&self) {
-        let ids: Vec<u64> = self
-            .inner
-            .read()
-            .map(|g| {
-                g.tasks
-                    .values()
-                    .filter(|r| matches!(r.status, HttpTaskStatus::Paused | HttpTaskStatus::Error))
-                    .map(|r| r.id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ids: Vec<u64> = {
+            let g = self.inner.read().unwrap();
+            g.tasks
+                .values()
+                .filter(|r| {
+                    // 带来源的网盘任务由网盘模块按并发上限排队恢复，避免一次性全部开始触发限流
+                    r.source.is_none()
+                        && matches!(r.status, HttpTaskStatus::Paused | HttpTaskStatus::Error)
+                })
+                .map(|r| r.id)
+                .collect()
+        };
         for id in ids {
             let _ = self.resume(id).await;
         }
@@ -1040,6 +1308,7 @@ impl HttpManager {
             }
 
             // 汇总结果
+            let mut auto_retry = false;
             let finalized = {
                 let mut g = mgr.inner.write().unwrap();
                 if let Some(rh) = g.running.remove(&id)
@@ -1052,7 +1321,18 @@ impl HttpManager {
                 g.speeds.remove(&id);
 
                 if let Some(err_msg) = first_error {
-                    if let Some(t) = g.tasks.get_mut(&id) {
+                    let can_retry = g.tasks.get(&id).is_some_and(|t| t.source.is_some())
+                        && looks_like_link_expired(&err_msg)
+                        && g.auto_refresh_attempts.get(&id).copied().unwrap_or(0)
+                            < MAX_AUTO_LINK_REFRESH;
+                    if can_retry {
+                        *g.auto_refresh_attempts.entry(id).or_insert(0) += 1;
+                        if let Some(t) = g.tasks.get_mut(&id) {
+                            t.status = HttpTaskStatus::Paused;
+                            t.error = Some(format!("下载链接已失效，正在自动续签：{err_msg}"));
+                        }
+                        auto_retry = true;
+                    } else if let Some(t) = g.tasks.get_mut(&id) {
                         t.status = HttpTaskStatus::Error;
                         t.error = Some(err_msg);
                     }
@@ -1061,11 +1341,19 @@ impl HttpManager {
                     if t.single_stream {
                         t.total_bytes = Some(t.downloaded_bytes());
                     }
-                    Some((t.part_path.clone(), t.final_path.clone()))
+                    let paths = (t.part_path.clone(), t.final_path.clone());
+                    g.auto_refresh_attempts.remove(&id);
+                    Some(paths)
                 } else {
                     None
                 }
             };
+
+            if auto_retry {
+                mgr.save_state();
+                spawn_auto_refresh_resume(mgr.clone(), id);
+                return;
+            }
 
             if let Some((part_path, final_path)) = finalized {
                 // 全部片完成，将 `.rbitpart` 原子重命名为最终文件
@@ -1133,7 +1421,9 @@ async fn download_segment_with_retry(
                     return Ok(());
                 }
                 attempt += 1;
-                if single_stream || attempt > MAX_RETRIES {
+                let err_text = format!("{e:#}");
+                // 403 / 401 / 410 等临时链接失效类错误立即返回，交由外层触发自动续签，不空等退避重试
+                if single_stream || looks_like_link_expired(&err_text) || attempt > MAX_RETRIES {
                     return Err(e);
                 }
                 tracing::warn!(
@@ -1563,6 +1853,45 @@ fn make_part_path(final_path: &Path) -> PathBuf {
     let mut os = final_path.as_os_str().to_os_string();
     os.push(".rbitpart");
     PathBuf::from(os)
+}
+
+/// 与 `unique_target_path` 相同，但额外避开已被其他未完成任务预占的路径（排队任务尚未创建临时文件）
+#[cfg_attr(not(feature = "baidu"), allow(dead_code))]
+fn unique_target_path_excluding(folder: &Path, filename: &str, reserved: &[PathBuf]) -> PathBuf {
+    let taken = |p: &Path| p.exists() || make_part_path(p).exists() || reserved.iter().any(|r| r == p);
+    let candidate = folder.join(filename);
+    if !taken(&candidate) {
+        return candidate;
+    }
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download")
+        .to_string();
+    let ext = candidate.extension().and_then(|e| e.to_str()).map(str::to_string);
+    for i in 1..10000 {
+        let next_name = match &ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let next = folder.join(next_name);
+        if !taken(&next) {
+            return next;
+        }
+    }
+    folder.join(format!("{stem}_{}", now_unix_secs()))
+}
+
+/// 带来源任务链接失效时自动续签并重启（经由普通函数 + Box::pin 断开 async 递归类型）
+fn spawn_auto_refresh_resume(mgr: HttpManager, id: u64) {
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if let Err(e) = mgr.resume_inner(id, true).await {
+                tracing::warn!("任务 {id} 自动续签下载链接失败: {e:#}");
+            }
+        });
+    tokio::spawn(fut);
 }
 
 fn now_unix_secs() -> u64 {
@@ -2028,5 +2357,169 @@ mod tests {
         assert!(err.to_string().contains("不是有效的 .torrent"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_sourced_task_auto_refreshes_expired_link_and_resumes_intact() {
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Response};
+        use axum::{Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..(1536 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let data_v1 = Arc::new(payload.clone());
+        let data_v2 = Arc::new(payload.clone());
+        let v1_hits = Arc::new(AtomicUsize::new(0));
+        let v1_hits_srv = v1_hits.clone();
+
+        let serve_range = |data: Arc<Vec<u8>>, hdrs: HeaderMap| {
+            let total = data.len();
+            if let Some(range) = hdrs.get("range").and_then(|v| v.to_str().ok())
+                && let Some(spec) = range.strip_prefix("bytes=")
+                && let Some((s, e)) = spec.split_once('-')
+                && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+            {
+                let end = end.min(total - 1);
+                let slice = data[start..=end].to_vec();
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(CONTENT_LENGTH, slice.len())
+                    .header(ACCEPT_RANGES, "bytes")
+                    .body(Body::from(slice))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, total)
+                .header(ACCEPT_RANGES, "bytes")
+                .body(Body::from((*data).clone()))
+                .unwrap()
+        };
+
+        let app = Router::new()
+            .route(
+                "/expired",
+                get({
+                    let d = data_v1.clone();
+                    let hits = v1_hits_srv.clone();
+                    move |hdrs: HeaderMap| {
+                        let d = d.clone();
+                        let h = hits.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            // 仅首次探测放行，实际分片拉取返回 403 模拟 dlink 过期
+                            if h == 0 {
+                                serve_range(d, hdrs)
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Body::from("link expired"))
+                                    .unwrap()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/fresh",
+                get(move |hdrs: HeaderMap| {
+                    let d = data_v2.clone();
+                    async move { serve_range(d, hdrs) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbit_sourced_refresh_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mgr = HttpManager::load_or_new(client, tmp_dir.join("http_tasks.json"), 0);
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_cb = refresh_calls.clone();
+        mgr.set_link_refresher(Arc::new(move |_src| {
+            let n = refresh_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let path = if n == 0 { "/expired" } else { "/fresh" };
+                Ok(RefreshedLink {
+                    urls: vec![format!("http://{addr}{path}")],
+                    headers: HttpRequestHeaders::default(),
+                })
+            })
+        }));
+
+        let id = mgr
+            .add_deferred_sourced_task(
+                "archive.bin",
+                Some(payload.len() as u64),
+                tmp_dir.clone(),
+                2,
+                HttpRequestHeaders::default(),
+                HttpTaskSource::BaiduPan {
+                    path: "/test/archive.bin".to_string(),
+                    fs_id: 777,
+                },
+            )
+            .unwrap();
+
+        mgr.resume(id).await.unwrap();
+
+        let mut completed = false;
+        for _ in 0..80 {
+            let (snaps, _) = mgr.snapshot();
+            if let Some(s) = snaps.iter().find(|x| x.id == id)
+                && s.status == HttpTaskStatus::Completed
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(completed, "403 链接过期后应自动续签并完成下载");
+        assert!(refresh_calls.load(Ordering::SeqCst) >= 2);
+
+        let written = std::fs::read(tmp_dir.join("archive.bin")).unwrap();
+        assert_eq!(written.len(), payload.len());
+        assert_eq!(written, payload);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_legacy_http_tasks_json_without_source_loads_cleanly() {
+        let legacy = r#"[{
+            "id": 1,
+            "url": "https://example.com/a.bin",
+            "final_url": "https://example.com/a.bin",
+            "filename": "a.bin",
+            "output_folder": "/tmp",
+            "part_path": "/tmp/a.bin.rbitpart",
+            "final_path": "/tmp/a.bin",
+            "total_bytes": 1024,
+            "accept_ranges": true,
+            "single_stream": false,
+            "etag": null,
+            "last_modified": null,
+            "headers": {},
+            "threads": 4,
+            "segments": [{"index": 0, "start": 0, "end": 1023, "downloaded": 1024}],
+            "status": "Completed",
+            "error": null,
+            "created_ts": 1
+        }]"#;
+        let recs: Vec<HttpTaskRecord> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].source.is_none());
     }
 }

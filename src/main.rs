@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "baidu")]
+mod baidu;
 mod bridge;
 mod bt_history;
 mod config;

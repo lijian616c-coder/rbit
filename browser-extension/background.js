@@ -221,6 +221,15 @@ async function saveTextToRbit(payload) {
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
+      id: "rbit-baidu-share",
+      title: "用清流转存并下载此百度网盘分享",
+      contexts: ["link"],
+      targetUrlPatterns: [
+        "*://pan.baidu.com/s/*",
+        "*://pan.baidu.com/share/init*"
+      ]
+    });
+    chrome.contextMenus.create({
       id: "rbit-download-video-page",
       title: "用 rbit 下载当前页面视频（B站 / 抖音 / YouTube，自动带登录态）",
       contexts: ["page", "video", "link"]
@@ -260,11 +269,117 @@ function setupContextMenus() {
 
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
+  syncBaiduSession(true);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
+  syncBaiduSession(true);
 });
+
+// 百度网盘登录态自动同步（仅发往本地 127.0.0.1 的 rbit，且带节流与防抖）
+let lastBaiduSyncAt = 0;
+let baiduSyncTimer = null;
+
+async function collectBaiduPanCookieHeader() {
+  try {
+    const [panList, rootList] = await Promise.all([
+      chrome.cookies.getAll({ url: "https://pan.baidu.com/" }).catch(() => []),
+      chrome.cookies.getAll({ domain: "baidu.com" }).catch(() => [])
+    ]);
+    const map = new Map();
+    for (const c of rootList || []) {
+      if (c && c.name && c.value && c.name !== "BDCLND") {
+        map.set(c.name, c.value);
+      }
+    }
+    // pan.baidu.com 域名下的 STOKEN 等优先覆盖
+    for (const c of panList || []) {
+      if (c && c.name && c.value && c.name !== "BDCLND") {
+        map.set(c.name, c.value);
+      }
+    }
+    if (!map.has("BDUSS")) return "";
+    return Array.from(map.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+  } catch {
+    return "";
+  }
+}
+
+async function syncBaiduSession(force = false) {
+  const now = Date.now();
+  if (!force && now - lastBaiduSyncAt < 10 * 60 * 1000) {
+    return { ok: true, skipped: true };
+  }
+  const cookieHeader = await collectBaiduPanCookieHeader();
+  if (!cookieHeader) {
+    return { ok: false, message: "浏览器中尚未登录 pan.baidu.com" };
+  }
+  const settings = await getSettings();
+  const alive = await pingRbit(settings.port, 900);
+  if (!alive || !alive.ok) {
+    return { ok: false, message: "未连接到本地 rbit，请先启动清流下载" };
+  }
+  try {
+    const resp = await fetch(`http://127.0.0.1:${settings.port}/api/baidu/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cookie_header: cookieHeader })
+    });
+    if (!resp.ok) {
+      return { ok: false, message: `同步登录态失败 (HTTP ${resp.status})` };
+    }
+    lastBaiduSyncAt = now;
+    return await resp.json();
+  } catch (e) {
+    return { ok: false, message: String(e) };
+  }
+}
+
+function scheduleBaiduSync() {
+  if (baiduSyncTimer) clearTimeout(baiduSyncTimer);
+  baiduSyncTimer = setTimeout(() => {
+    baiduSyncTimer = null;
+    syncBaiduSession(true);
+  }, 1500);
+}
+
+chrome.cookies.onChanged.addListener(({ cookie }) => {
+  if (!cookie || !cookie.domain) return;
+  if (/baidu\.com$/i.test(cookie.domain) && (cookie.name === "BDUSS" || cookie.name === "STOKEN")) {
+    scheduleBaiduSync();
+  }
+});
+
+async function sendBaiduShareToRbit(shareUrl, pwd) {
+  const settings = await getSettings();
+  const alive = await pingRbit(settings.port, 900);
+  if (!alive || !alive.ok) {
+    return { ok: false, message: "未连接到本地清流下载，请先启动 rbit" };
+  }
+  // 发送分享前先确保登录态最新
+  await syncBaiduSession(true);
+
+  let bdclnd = "";
+  try {
+    const c = await chrome.cookies.get({ url: "https://pan.baidu.com/", name: "BDCLND" });
+    if (c && c.value) bdclnd = c.value;
+  } catch {}
+
+  const resp = await fetch(`http://127.0.0.1:${settings.port}/api/baidu/share`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: shareUrl,
+      pwd: pwd || null,
+      bdclnd: bdclnd || null,
+      open: true
+    })
+  });
+  return await resp.json();
+}
 
 // 扫描当前网页内全部链接、图片、音视频及磁力链
 async function scanPageAndOpenBatch(tab) {
@@ -487,7 +602,11 @@ async function scanPageAndOpenTextExtractor(tab, initialTab = "single") {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId === "rbit-download-video-page") {
+  if (info.menuItemId === "rbit-baidu-share") {
+    const targetUrl = info.linkUrl || info.pageUrl || (tab && tab.url);
+    if (!targetUrl) return;
+    await sendBaiduShareToRbit(targetUrl, "");
+  } else if (info.menuItemId === "rbit-download-video-page") {
     const targetUrl = info.linkUrl || info.pageUrl || (tab && tab.url);
     if (!targetUrl) return;
     await sendSingleToRbit({
@@ -679,7 +798,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const settings = await getSettings();
       const port = msg.port || settings.port;
       const info = await pingRbit(port);
+      if (info && info.ok && info.baidu_enabled && !info.baidu_logged_in) {
+        syncBaiduSession(false);
+      }
       sendResponse({ connected: Boolean(info && info.ok), info, settings });
+    } else if (msg.type === "SYNC_BAIDU_SESSION") {
+      const res = await syncBaiduSession(true);
+      sendResponse(res);
+    } else if (msg.type === "BAIDU_SHARE_OPEN") {
+      const res = await sendBaiduShareToRbit(msg.url || "", msg.pwd || "");
+      sendResponse(res);
     } else if (msg.type === "GET_TAB_MEDIA") {
       const list = tabMediaMap.get(msg.tabId) || [];
       sendResponse({ items: list });

@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "baidu")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,13 +20,15 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
 use url::form_urlencoded;
 
+#[cfg(feature = "baidu")]
+use crate::baidu::{BaiduCommand, BaiduManager, BaiduViewState, is_baidu_share_url};
 use crate::bridge::spawn_bridge_server;
 use crate::bt_history::{BtCompletedStore, CompletedBtRecord};
 use crate::config::AppConfig;
 use crate::format::kib_to_bps;
 use crate::http_dl::{
-    HttpAddOutcome, HttpManager, HttpRequestHeaders, HttpTaskSnapshot, HttpTaskStatus,
-    fetch_torrent_bytes, is_probable_torrent_url,
+    HttpAddOutcome, HttpManager, HttpRequestHeaders, HttpTaskSnapshot, HttpTaskSource,
+    HttpTaskStatus, fetch_torrent_bytes, is_probable_torrent_url,
 };
 use crate::trackers::{
     TrackerSyncResult, fetch_public_trackers, load_cached_or_fallback, merge_trackers, to_url_set,
@@ -47,6 +52,7 @@ pub enum TaskProtocol {
     Bt,
     Http,
     Video,
+    Pan,
 }
 
 impl TaskProtocol {
@@ -55,6 +61,7 @@ impl TaskProtocol {
             Self::Bt => "BT",
             Self::Http => "HTTP",
             Self::Video => "视频",
+            Self::Pan => "网盘",
         }
     }
 }
@@ -218,6 +225,8 @@ pub struct EngineSnapshot {
 
 pub enum EngineCommand {
     TorrentSearch(crate::torrent_search::Request),
+    #[cfg(feature = "baidu")]
+    Baidu(BaiduCommand),
     AddLink {
         url: String,
         mode: AddLinkMode,
@@ -277,6 +286,9 @@ pub struct EngineHandle {
     tx: UnboundedSender<EngineCommand>,
     snapshot: Arc<RwLock<EngineSnapshot>>,
     repaint_ctx: Arc<RwLock<Option<eframe::egui::Context>>>,
+    window_activator: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(feature = "baidu")]
+    baidu_state: Arc<RwLock<BaiduViewState>>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -288,6 +300,9 @@ impl EngineHandle {
             tx,
             snapshot: Default::default(),
             repaint_ctx: Default::default(),
+            window_activator: Default::default(),
+            #[cfg(feature = "baidu")]
+            baidu_state: Default::default(),
             runtime: None,
         };
         (handle, rx)
@@ -303,19 +318,39 @@ impl EngineHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Arc::new(RwLock::new(EngineSnapshot::default()));
         let repaint_ctx = Arc::new(RwLock::new(None));
+        let window_activator: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(RwLock::new(None));
+        #[cfg(feature = "baidu")]
+        let baidu_state = Arc::new(RwLock::new(BaiduViewState::default()));
 
         let snap_clone = snapshot.clone();
         let ctx_clone = repaint_ctx.clone();
+        let activator_clone = window_activator.clone();
+        #[cfg(feature = "baidu")]
+        let baidu_state_clone = baidu_state.clone();
         let tx_clone = tx.clone();
 
         runtime.spawn(async move {
-            run_engine_loop(initial_config, rx, tx_clone, snap_clone, ctx_clone).await;
+            run_engine_loop(
+                initial_config,
+                rx,
+                tx_clone,
+                snap_clone,
+                ctx_clone,
+                activator_clone,
+                #[cfg(feature = "baidu")]
+                baidu_state_clone,
+            )
+            .await;
         });
 
         Ok(Self {
             tx,
             snapshot,
             repaint_ctx,
+            window_activator,
+            #[cfg(feature = "baidu")]
+            baidu_state,
             runtime: Some(runtime),
         })
     }
@@ -324,6 +359,17 @@ impl EngineHandle {
         if let Ok(mut guard) = self.repaint_ctx.write() {
             *guard = Some(ctx);
         }
+    }
+
+    pub fn set_window_activator(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.window_activator.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    #[cfg(feature = "baidu")]
+    pub fn baidu_state(&self) -> Arc<RwLock<BaiduViewState>> {
+        self.baidu_state.clone()
     }
 
     pub fn send(&self, cmd: EngineCommand) {
@@ -714,10 +760,15 @@ fn collect_snapshot(
             "单流".to_string()
         };
 
+        let (protocol, source_id) = match &h.source {
+            Some(HttpTaskSource::BaiduPan { path, .. }) => (TaskProtocol::Pan, path.clone()),
+            None => (TaskProtocol::Http, h.url.clone()),
+        };
+
         tasks.push(TaskRowView {
             key: TaskKey::Http(h.id),
-            protocol: TaskProtocol::Http,
-            source_id: h.url.clone(),
+            protocol,
+            source_id,
             name: h.filename.clone(),
             output_folder: h.output_folder.clone(),
             status,
@@ -933,13 +984,35 @@ async fn run_engine_loop(
     self_tx: UnboundedSender<EngineCommand>,
     snapshot: Arc<RwLock<EngineSnapshot>>,
     repaint_ctx: Arc<RwLock<Option<eframe::egui::Context>>>,
+    window_activator: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(feature = "baidu")] baidu_state: Arc<RwLock<BaiduViewState>>,
 ) {
+    #[cfg(not(feature = "baidu"))]
+    let _ = &window_activator;
+
     let http_client = build_http_client();
     let http_mgr = HttpManager::load_or_new(
         http_client.clone(),
         AppConfig::http_tasks_file(),
         u64::from(config.download_limit_kib).saturating_mul(1024),
     );
+    let baidu_logged_in = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "baidu")]
+    let baidu_mgr = {
+        let snap_t = snapshot.clone();
+        let rctx_t = repaint_ctx.clone();
+        let toast_fn = Arc::new(move |is_error: bool, text: String| {
+            push_toast(&snap_t, &rctx_t, is_error, text);
+        });
+        BaiduManager::new(
+            &config,
+            http_mgr.clone(),
+            baidu_state,
+            repaint_ctx.clone(),
+            window_activator,
+            toast_fn,
+        )
+    };
     let video_mgr = VideoManager::load_or_new(
         AppConfig::video_tasks_file(),
         config.download_limit_kib,
@@ -1002,6 +1075,7 @@ async fn run_engine_loop(
             config.bridge_port,
             self_tx.clone(),
             shared_dl_dir.clone(),
+            baidu_logged_in.clone(),
             bridge_shutdown_rx,
         )
         .await
@@ -1071,6 +1145,11 @@ async fn run_engine_loop(
         tokio::select! {
             _ = tick.tick() => {
                 tick_count += 1;
+                #[cfg(feature = "baidu")]
+                {
+                    baidu_mgr.pump_queue();
+                    baidu_logged_in.store(baidu_mgr.is_logged_in(), Ordering::Relaxed);
+                }
                 // 定期记录已完成 BT 文件清单（用于重启防重下）并将 HTTP/视频断点落盘
                 if tick_count == 2 || tick_count.is_multiple_of(10) {
                     sync_completed_bt_history(&api, &mut bt_history, config.bt_pause_on_complete).await;
@@ -1103,6 +1182,8 @@ async fn run_engine_loop(
                         }
                         sync_completed_bt_history(&api, &mut bt_history, false).await;
                         let _ = bridge_shutdown_tx.send(true);
+                        #[cfg(feature = "baidu")]
+                        baidu_mgr.shutdown();
                         wx_mgr.shutdown();
                         http_mgr.shutdown();
                         video_mgr.shutdown();
@@ -1164,6 +1245,12 @@ async fn run_engine_loop(
                             request.run().await;
                             request_repaint(&ctx);
                         });
+                    }
+                    #[cfg(feature = "baidu")]
+                    EngineCommand::Baidu(bcmd) => {
+                        baidu_mgr.handle_command(bcmd);
+                        baidu_logged_in.store(baidu_mgr.is_logged_in(), Ordering::Relaxed);
+                        force_refresh = true;
                     }
                     EngineCommand::RefreshTrackers => {
                         if !syncing_trackers {
@@ -1264,6 +1351,17 @@ async fn run_engine_loop(
                     } => {
                         let raw_trimmed = url.trim().to_string();
                         if raw_trimmed.is_empty() {
+                            continue;
+                        }
+
+                        #[cfg(feature = "baidu")]
+                        if mode == AddLinkMode::Auto && is_baidu_share_url(&raw_trimmed) {
+                            baidu_mgr.handle_command(BaiduCommand::ShareOpen {
+                                text: raw_trimmed,
+                                pwd: None,
+                                bdclnd: None,
+                                activate_window: false,
+                            });
                             continue;
                         }
 
@@ -1575,6 +1673,8 @@ async fn run_engine_loop(
                         tokio::spawn(async move {
                             hmgr.resume_all().await;
                         });
+                        #[cfg(feature = "baidu")]
+                        baidu_mgr.requeue_paused_tasks();
                         video_mgr.resume_all();
                         push_toast(&snapshot, &repaint_ctx, false, "已恢复全部下载任务");
                         force_refresh = true;
@@ -1757,6 +1857,8 @@ async fn run_engine_loop(
                             new_cfg.wx_proxy_port,
                             new_cfg.wx_api_port,
                         );
+                        #[cfg(feature = "baidu")]
+                        baidu_mgr.update_config(&new_cfg);
                         if let Ok(mut g) = shared_dl_dir.write() {
                             *g = new_cfg.download_dir.to_string_lossy().into_owned();
                         }

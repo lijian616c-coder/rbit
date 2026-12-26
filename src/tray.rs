@@ -38,7 +38,7 @@ impl TrayController {
         let show_item = MenuItem::with_id("rbit_tray_show", "显示主窗口", true, None);
         let resume_item = MenuItem::with_id("rbit_tray_resume_all", "全部继续", true, None);
         let pause_item = MenuItem::with_id("rbit_tray_pause_all", "全部暂停", true, None);
-        let quit_item = MenuItem::with_id("rbit_tray_quit", "退出 rbit", true, None);
+        let quit_item = MenuItem::with_id("rbit_tray_quit", "完全退出", true, None);
 
         let show_id = show_item.id().clone();
         let resume_id = resume_item.id().clone();

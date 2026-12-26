@@ -1,5 +1,7 @@
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
+const baiduStatusText = document.getElementById("baiduStatusText");
+const syncBaiduBtn = document.getElementById("syncBaiduBtn");
 const mediaCount = document.getElementById("mediaCount");
 const mediaList = document.getElementById("mediaList");
 const autoInterceptEl = document.getElementById("autoIntercept");
@@ -41,9 +43,25 @@ async function refreshStatus() {
   if (res && res.connected) {
     statusDot.className = "dot ok";
     statusText.textContent = `已连接 rbit v${res.info.version}`;
+    if (res.info.baidu_enabled) {
+      if (res.info.baidu_logged_in) {
+        baiduStatusText.style.color = "#5ee3a8";
+        baiduStatusText.textContent = "百度网盘：已同步登录 ✓";
+      } else {
+        baiduStatusText.style.color = "#9fb0c7";
+        baiduStatusText.textContent = "百度网盘：未登录（请先在浏览器登录 pan.baidu.com）";
+      }
+      syncBaiduBtn.disabled = false;
+    } else {
+      baiduStatusText.textContent = "百度网盘：当前版本未启用";
+      syncBaiduBtn.disabled = true;
+    }
   } else {
     statusDot.className = "dot err";
     statusText.textContent = "未连接（请先启动 rbit）";
+    baiduStatusText.style.color = "#9fb0c7";
+    baiduStatusText.textContent = "百度网盘：等待连接 rbit";
+    syncBaiduBtn.disabled = true;
   }
 }
 
@@ -111,6 +129,20 @@ async function loadTabMedia() {
     mediaList.appendChild(row);
   }
 }
+
+document.getElementById("syncBaiduBtn").addEventListener("click", async () => {
+  syncBaiduBtn.disabled = true;
+  syncBaiduBtn.textContent = "同步中...";
+  const r = await chrome.runtime.sendMessage({ type: "SYNC_BAIDU_SESSION" });
+  syncBaiduBtn.disabled = false;
+  syncBaiduBtn.textContent = "同步登录态";
+  if (r && r.ok) {
+    showToast("已同步浏览器百度网盘登录态");
+    setTimeout(refreshStatus, 600);
+  } else {
+    showToast((r && r.message) || "同步失败", true);
+  }
+});
 
 document.getElementById("downloadVideoPageBtn").addEventListener("click", async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });

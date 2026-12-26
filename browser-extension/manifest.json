@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "rbit 下载助手",
-  "version": "0.2.0",
-  "description": "配合纯净 Rust 下载器 rbit：网页下载自动接管、右键单链下载、按扩展名批量下载、网页音视频嗅探、正文提取与多章节合并。",
+  "version": "0.3.0",
+  "description": "配合纯净 Rust 下载器 rbit（清流下载）：网页下载自动接管、百度网盘自动登录与分享转存、右键单链下载、按扩展名批量下载、网页音视频嗅探与正文提取。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -19,6 +19,16 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://pan.baidu.com/s/*",
+        "https://pan.baidu.com/share/init*"
+      ],
+      "js": ["baidu_share.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "permissions": [
     "contextMenus",
     "downloads",

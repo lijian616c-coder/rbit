@@ -25,6 +25,10 @@ pub fn extreme_tracker_list_urls() -> Vec<String> {
     urls
 }
 
+/// 百度网盘下载默认 UA（与官方客户端一致，大文件下载接口会校验）
+pub const DEFAULT_BAIDU_DOWNLOAD_UA: &str =
+    "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows;android-android;11.0;JSbridge4.4.0";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -78,6 +82,18 @@ pub struct AppConfig {
     pub confirm_on_exit: bool,
     /// BT 任务下载完成后自动暂停做种（方便直接解压/移动/删除文件，避免文件被占用）
     pub bt_pause_on_complete: bool,
+    /// 点击窗口关闭按钮 (X) 时直接最小化到系统托盘（仅托盘菜单「完全退出」可真正退出）
+    pub close_to_tray: bool,
+    /// 百度网盘任务默认分片线程数（非会员建议 ≤ 4，过高易触发限流）
+    pub baidu_threads: usize,
+    /// 百度网盘同时下载的最大文件数（其余自动排队）
+    pub baidu_max_active: usize,
+    /// 下载网盘文件时使用的 User-Agent（遇风控 403/31326 可切换）
+    pub baidu_download_ua: String,
+    /// 分享链接默认转存到的网盘目录
+    pub baidu_transfer_dir: String,
+    /// 允许浏览器扩展自动同步浏览器中的百度网盘登录态
+    pub baidu_sync_from_extension: bool,
 }
 
 impl Default for AppConfig {
@@ -115,6 +131,12 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             confirm_on_exit: true,
             bt_pause_on_complete: false,
+            close_to_tray: true,
+            baidu_threads: 4,
+            baidu_max_active: 2,
+            baidu_download_ua: DEFAULT_BAIDU_DOWNLOAD_UA.to_string(),
+            baidu_transfer_dir: "/清流转存".to_string(),
+            baidu_sync_from_extension: true,
         }
     }
 }
@@ -189,6 +211,12 @@ impl AppConfig {
         Self::data_dir().join("active_instance.json")
     }
 
+    /// 百度网盘登录态（Windows 下使用 DPAPI 加密，仅当前用户可解密）
+    #[cfg_attr(not(feature = "baidu"), allow(dead_code))]
+    pub fn baidu_session_file() -> PathBuf {
+        Self::data_dir().join("baidu_session.bin")
+    }
+
     pub fn tools_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
@@ -211,6 +239,8 @@ impl AppConfig {
         {
             Ok(mut cfg) => {
                 cfg.http_threads = cfg.http_threads.clamp(1, 32);
+                cfg.baidu_threads = cfg.baidu_threads.clamp(1, 16);
+                cfg.baidu_max_active = cfg.baidu_max_active.clamp(1, 8);
                 cfg
             }
             Err(e) => {
@@ -244,5 +274,17 @@ mod tests {
         assert_eq!(cfg.http_threads, 12);
         assert!(cfg.minimize_to_tray);
         assert!(cfg.confirm_on_exit);
+    }
+
+    #[test]
+    fn test_old_config_json_defaults_close_to_tray_and_baidu_options() {
+        let legacy_json = r#"{"dark_mode": true, "confirm_on_exit": true}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.baidu_threads, 4);
+        assert_eq!(cfg.baidu_max_active, 2);
+        assert_eq!(cfg.baidu_transfer_dir, "/清流转存");
+        assert!(cfg.baidu_sync_from_extension);
+        assert_eq!(cfg.baidu_download_ua, DEFAULT_BAIDU_DOWNLOAD_UA);
     }
 }
