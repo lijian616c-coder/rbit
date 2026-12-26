@@ -1,48 +1,61 @@
-# rbit
+# rbit（清流下载）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/lijian616c-coder/rbit/actions/workflows/ci.yml/badge.svg)](https://github.com/lijian616c-coder/rbit/actions/workflows/ci.yml)
 
-一个干净、极简、零广告、零后台驻留的 **纯 Rust 多协议桌面下载器**。
+**下载界的一股清流** —— 一个干净、极简、零广告、零捆绑的 **纯 Rust 多协议桌面下载器与网页内容采集助手**。
 
-基于 [`librqbit`](https://github.com/ikatson/rqbit) 异步 BitTorrent 引擎、自研多线程 HTTP Range 断点续传引擎与 [`eframe` / `egui`](https://github.com/emilk/egui) 原生桌面界面构建，并配套免注册表的 Manifest V3 浏览器扩展与可插拔视频站点引擎。
+基于 [`librqbit`](https://github.com/ikatson/rqbit) 异步 BitTorrent 引擎、自研多线程 HTTP Range 断点续传引擎与 [`eframe` / `egui`](https://github.com/emilk/egui) 原生桌面界面构建，配套免注册表的 Manifest V3 浏览器扩展（`v0.2.0`）与可插拔视频站点引擎。
 
 ---
 
 ## 核心特性
 
-- **纯净无流氓行为**：单文件可执行程序，无弹窗广告、无捆绑服务；关闭窗口即保存全部进度/断点、自动还原代理并彻底退出进程。
-- **绿色便携模式**：当 `rbit.exe` 同级目录存在 `portable.flag` 或 `data/` 目录时，所有配置、BT 会话、DHT 路由表、公共 Tracker 缓存、断点与默认下载目录全部保留在软件自身目录内，不污染系统盘。
-- **BT / 磁力全能（类 qBittorrent 体验）**：
-  - 支持 `.torrent` 文件（含直接拖拽到窗口）、`magnet:` 磁力链接、40 位裸 InfoHash；
-  - 内置 DHT、TCP + uTP 双栈（含 IPv6）、UPnP 自动端口映射、局域网发现（LSD）、FastResume 与单文件勾选下载；
-  - 自动从多镜像订阅源同步公共 Tracker 并自动注入任务，支持自定义 Tracker。
-- **HTTP / HTTPS 多线程分片 + 真·断点续传**：
-  - 自动探测 `HEAD` / `Range: bytes=0-0`，支持 1～32 并发分片线程、分片进度实时可视化、断流自动重连；
-  - 定期与退出时落盘分片偏移（`.rbitpart` + `http_tasks.json`），暂停或重启软件零重复续传；
-  - 支持透传并持久化 `Referer` / `Cookie` / `User-Agent`，避免防盗链 403；
-  - 自动根据 `Content-Type` 为无后缀直链补全扩展名，并支持**画廊/图站二级 HTML 预览页自动穿透提取高清原图**（内置温和并发限流）。
-- **浏览器网页感应与右键扩展（Chrome / Edge 通用）**：
-  - 本地回环桥接服务（仅监听 `127.0.0.1:16800`，无需修改注册表）；
-  - 自动接管指定扩展名的浏览器下载（`rbit` 未运行时自动放行浏览器自身下载）；
-  - 右键菜单：下载单链（自动穿透二级页原图）、直接下载当前图片/媒体、**批量扫描本页全部资源并按扩展名/图集分组自选下载**、一键带登录态下载当前页视频；
-  - 轻量实时网页音视频流嗅探。
-- **可插拔全平台视频引擎 & 微信视频号按需嗅探**：
-  - 支持接入 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) + [`FFmpeg`](https://ffmpeg.org/)（放入 `tools/` 目录，支持软件内一键下载/更新 `yt-dlp`），覆盖 **B站 / 抖音（支持直接贴 APP 分享口令） / YouTube / 小红书 / X / `.m3u8`** 等 1000+ 站点，浏览器扩展可直接导出 Netscape Cookie 透传绕过 Windows Cookie 加密锁；
-  - 支持按需挂载 [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download)（`tools/wx_channels.exe`）用于微信视频号嗅探解密：默认关闭，开启前自动备份并串联现有 Windows 系统代理（不中断科学上网），停止或关闭窗口自动精准还原（含崩溃重启自愈守护）。
+### 纯净克制 · 现代桌面体验
+- **无流氓行为 & 绿色便携**：单文件可执行程序，无弹窗广告、无捆绑后台服务；当 `rbit.exe` 同级目录存在 `portable.flag` 或 `data/` 目录时自动启用绿色便携模式，配置、BT 会话、DHT 路由表、公共 Tracker 缓存、断点与默认下载目录全部留在软件自身目录内，不污染系统盘。
+- **系统托盘 & 单实例唤醒**：最小化自动收纳到右下角托盘继续后台下载与浏览器接管；再次打开图标自动唤醒并置顶现有窗口，不会重复多开；点击关闭按钮弹出精简确认框，可选择「最小化到托盘」或「彻底退出」（退出前自动落盘全部进度/断点并还原代理）。
+- **分组折叠 & 清爽界面**：任务列表自动分为可折叠的「正在下载」与「已完成」两组，分组栏支持右键一键「删除所有」（可选连同本地磁盘文件一起删除）；内置高对比度浅色 / 深色主题与清晰中文排版。
+
+### BT / 磁力全能（类 qBittorrent 体验）
+- **多源直达，免先下种子**：支持 `.torrent` 文件（含直接拖拽到窗口）、浏览器带登录态 Cookie 内存直拉 `.torrent`、动态 `application/x-bittorrent` 响应自动转交 BT、`magnet:` 磁力链接与 40 位裸 InfoHash。
+- **完整协议栈 & 可控解析**：内置 DHT、TCP + uTP 双栈（含 IPv6）、UPnP 自动端口映射、局域网发现（LSD）、FastResume 与单文件勾选下载；磁力元数据解析时实时显示耗时，支持单项 `×` 取消或「全部取消」，告别失效磁力一直转圈。
+- **已完成防误重下**：自动维护已完成种子归档记录（`bt_completed.json`），文件解压移走或删除后重启软件不会从 0% 重新拉取；支持在设置中开启「BT 完成后自动暂停做种」。
+- **多源并发公共 Tracker 聚合**：并发拉取并去重多路公开 Tracker 源自动注入任务，内置「精选推荐（400+）」与「极限全量（1300+）」预设，并支持自定义 Tracker。
+- **内置公开种子搜索 & Tracker 查人数（Scrape）**：
+  - 左侧「公共 Tracker → 种子搜索」默认并发检索 [Torrents.csv](https://torrents-csv.com/)、[Bitsearch](https://bitsearch.eu/api)、[Knaben](https://knaben.org/api/v1/) 和 APIBay，关键词仅发送给已勾选源，支持分页加载更多与失败源单独重试；
+  - 列表按 InfoHash 跨来源去重（同名不同哈希分别保留），悬停「来源」列可查看全部命中源，可一键复制磁力或按当前设置直接添加下载；
+  - 支持选择公共 Tracker 对结果行或任意磁力/BTIH 单独执行 [UDP (BEP 15)](https://www.bittorrent.org/beps/bep_0015.html) / [HTTP(S) (BEP 48)](https://www.bittorrent.org/beps/bep_0048.html) Scrape 查询，仅查做种与下载人数而不启动下载。
+
+### HTTP / HTTPS 多线程分片 + 真·断点续传
+- 自动探测 `HEAD` / `Range: bytes=0-0`，支持 1～32 并发分片线程、分片进度实时可视化、断流自动重连；
+- 定期与退出时落盘分片偏移（`.rbitpart` + `http_tasks.json`），暂停或重启软件零重复续传；
+- 支持透传并持久化 `Referer` / `Cookie` / `User-Agent`，避免防盗链 403；
+- 自动根据 `Content-Type` 为无后缀直链补全扩展名，并支持**画廊/图站二级 HTML 预览页自动穿透提取高清原图**（内置温和并发限流）。
+
+### 浏览器网页感应扩展（`v0.2.0`，Chrome / Edge 通用）
+- **免注册表本地桥接**：仅监听 `127.0.0.1:16800`，`rbit` 未运行时自动放行浏览器自身下载，并已屏蔽浏览器启动时的历史下载记录回放；
+- **右键与批量资源下载**：支持接管指定扩展名下载、右键单链下载（自动穿透二级页原图 / 自动转交动态种子）、下载当前图片/媒体、**批量扫描本页全部资源并按扩展名/图集分组自选下载**、一键带登录态下载当前页视频与实时音视频流嗅探；
+- **网页文字提取 & 多章节批量合并**：
+  - 支持一键提取当前页面正文，自动过滤导航栏、广告、评论等干扰块，并支持点选指定正文区域；
+  - 支持识别文章目录/连载章节列表，自选章节范围批量抓取并合并整理为 **TXT** 或 **Markdown**，可一键复制、浏览器导出或直存到 `rbit` 下载目录。
+
+### 可插拔全平台视频引擎 & 微信视频号按需嗅探
+- **全平台视频下载**：支持接入 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) + [`FFmpeg`](https://ffmpeg.org/)（放入 `tools/` 目录，支持软件内一键下载/更新 `yt-dlp`），支持多任务并发、实时速率与进度回显、416 断点重试与活动任务去重，覆盖 **B站（含 4K 音视频无损合并）/ 抖音（支持直接粘贴 APP 分享口令）/ YouTube / 小红书 / X / `.m3u8`** 等 1000+ 站点，浏览器扩展可直接导出 Netscape Cookie 透传绕过 Windows Cookie 加密锁；
+- **微信视频号按需嗅探**：支持按需挂载 [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download)（`tools/wx_channels.exe`）：默认关闭，开启前自动备份并串联现有 Windows 系统代理（不中断科学上网），停止或关闭窗口自动精准还原（含崩溃重启自愈守护）。
 
 ---
 
-## 常用快捷键
+## 常用快捷键与操作
 
 在主任务列表选中任务后：
 
-| 快捷键 | 功能 |
+| 操作 / 快捷键 | 功能 |
 | :--- | :--- |
-| `Delete` | 立即从列表移除任务（**保留本地磁盘文件**，方便连按清理） |
-| `Shift + Delete` | 弹出确认框并默认勾选「连同磁盘文件一起删除」（`Enter` 确认 / `Esc` 取消） |
+| `Delete` | 立即从列表移除选中任务（**保留本地磁盘文件**，方便连按清理） |
+| `Shift + Delete` | 弹出删除确认框并默认勾选「连同磁盘文件一起删除」（`Enter` 确认 / `Esc` 取消） |
 | `Space` | 快速暂停 / 继续当前选中任务 |
+| 右键分组标题栏 | 在「正在下载」或「已完成」分组标题上右键，可一键「删除所有」（可选同时删文件） |
 
 ---
 
@@ -96,20 +109,30 @@ powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```text
 rbit/
 ├── src/
-│   ├── main.rs            # 应用入口、中文字体加载与原生图标生成
-│   ├── config.rs          # JSON 配置持久化与绿色便携模式检测
-│   ├── engine.rs          # 统一异步调度引擎（BT / HTTP / 视频 / 微信视频号）
-│   ├── http_dl.rs         # 多线程 Range 分片 HTTP 引擎与断点续传
-│   ├── html_media.rs      # Content-Type 自动补全后缀与二级 HTML 原图穿透解析
-│   ├── trackers.rs        # 公共 Tracker 多镜像同步与本地缓存
-│   ├── bridge.rs          # 仅监听 127.0.0.1 的本地浏览器扩展 HTTP 桥接服务
-│   ├── video_dl.rs        # 可插拔 yt-dlp + ffmpeg 视频引擎封装
-│   ├── wechat_channels.rs # 微信视频号按需代理控制与系统代理备份/串联/自愈
-│   ├── format.rs          # 字节、速率、ETA、分享率格式化工具
-│   └── ui.rs              # 基于 egui / eframe 的类 qBittorrent 桌面界面
-├── browser-extension/     # Chrome / Edge 通用 Manifest V3 扩展
-├── scripts/               # 便携版打包脚本
-└── .github/workflows/     # GitHub Actions CI 与自动发布工作流
+│   ├── main.rs                 # 应用入口、单实例守护、中文字体加载与原生图标生成
+│   ├── single_instance.rs      # Windows 命名互斥量与回环唤醒已有窗口
+│   ├── tray.rs                 # 系统托盘图标、右键菜单与显示/隐藏控制
+│   ├── config.rs               # JSON 配置持久化与绿色便携模式检测
+│   ├── engine.rs               # 统一异步调度引擎（BT / HTTP / 视频 / 微信视频号）
+│   ├── bt_history.rs           # 已完成 BT 任务归档记录（防止移走文件后误重下）
+│   ├── http_dl.rs              # 多线程 Range 分片 HTTP 引擎、断点续传与种子内存直拉
+│   ├── html_media.rs           # Content-Type 自动补全后缀与二级 HTML 原图穿透解析
+│   ├── trackers.rs             # 公共 Tracker 多源并发聚合同步与预设管理
+│   ├── torrent_search.rs       # 公开索引搜索与 Tracker Scrape 查询
+│   ├── torrent_search/index.rs # 各搜索源请求、响应解析与分页
+│   ├── bridge.rs               # 仅监听 127.0.0.1 的本地浏览器扩展 HTTP 桥接服务（含文本直存）
+│   ├── video_dl.rs             # 可插拔 yt-dlp + ffmpeg 多并发视频引擎封装
+│   ├── wechat_channels.rs      # 微信视频号按需代理控制与系统代理备份/串联/自愈
+│   ├── format.rs               # 字节、速率、ETA、分享率格式化工具
+│   ├── ui.rs                   # 基于 egui / eframe 的主界面、主题系统与精简弹窗
+│   └── ui/torrent_search.rs    # 种子搜索与 Scrape 查询窗口
+├── browser-extension/          # Chrome / Edge 通用 Manifest V3 扩展（v0.2.0）
+│   ├── background.js           # 下载接管、右键菜单、视频流嗅探与桥接通信
+│   ├── popup.html / popup.js   # 扩展状态、视频流列表与快捷入口
+│   ├── batch.html / batch.js   # 页面资源按扩展名/图集分组批量下载界面
+│   └── text_extractor.js / text.html / text.js  # 网页正文提取与多章节目录批量合并
+├── scripts/                    # 便携版打包脚本
+└── .github/workflows/          # GitHub Actions CI 与自动发布工作流
 ```
 
 ---
